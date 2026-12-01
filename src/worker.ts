@@ -43,6 +43,19 @@ import {
   GITHUB_SYNC_PLUGIN_ID,
 } from './kpi-contract.ts';
 import { normalizePaperclipHealthResponse, requiresPaperclipBoardAccess } from './paperclip-health.ts';
+import {
+  SYNC_CHECKPOINT_SCOPE,
+  SyncBudgetExhaustedError,
+  SyncRunBudget,
+  buildPartialSyncMessage,
+  checkpointKey,
+  isInvocationScopeError,
+  isRunStoppingBudgetOrScopeError,
+  itemsAfterCheckpoint,
+  normalizeSyncCheckpoints,
+  toInvocationScopeLostError,
+  type SyncCheckpoint
+} from './sync-run-budget.ts';
 
 const GITHUB_SYNC_BASE_ORIGIN_KIND = `plugin:${GITHUB_SYNC_PLUGIN_ID}` as const;
 const GITHUB_ISSUE_ORIGIN_KIND = `plugin:${GITHUB_SYNC_PLUGIN_ID}:github-issue` as const;
@@ -350,7 +363,7 @@ interface PaperclipIssueDrawerCommentRecord {
 }
 
 interface SyncRunState {
-  status: 'idle' | 'running' | 'success' | 'error' | 'cancelled';
+  status: 'idle' | 'running' | 'success' | 'error' | 'cancelled' | 'partial';
   message?: string;
   checkedAt?: string;
   syncedIssuesCount?: number;
@@ -3619,6 +3632,33 @@ function appendRecentSyncFailureLogEntry(
   return [...(entries ?? []), entry].slice(-MAX_SYNC_FAILURE_LOG_ENTRIES);
 }
 
+// A run that stopped at its time budget and will continue from its checkpoint. Not an error.
+function createPartialSyncState(params: {
+  message: string;
+  trigger: 'manual' | 'schedule' | 'retry';
+  syncedIssuesCount: number;
+  createdIssuesCount: number;
+  skippedIssuesCount: number;
+  erroredIssuesCount?: number;
+  progress?: SyncProgressState;
+  recentFailures?: SyncFailureLogEntry[];
+}): SyncRunState {
+  const normalizedRecentFailures = normalizeSyncFailureLogEntries(params.recentFailures);
+
+  return {
+    status: 'partial',
+    message: params.message,
+    checkedAt: new Date().toISOString(),
+    syncedIssuesCount: params.syncedIssuesCount,
+    createdIssuesCount: params.createdIssuesCount,
+    skippedIssuesCount: params.skippedIssuesCount,
+    erroredIssuesCount: params.erroredIssuesCount,
+    lastRunTrigger: params.trigger,
+    ...(params.progress ? { progress: normalizeSyncProgress(params.progress) } : {}),
+    ...(normalizedRecentFailures ? { recentFailures: normalizedRecentFailures } : {})
+  };
+}
+
 function createErrorSyncState(params: {
   message: string;
   trigger: 'manual' | 'schedule' | 'retry';
@@ -5619,6 +5659,12 @@ function recordRecoverableSyncFailure(
     githubIssueNumber: snapshot.githubIssueNumber,
     error: getErrorMessage(error)
   });
+
+  if (isInvocationScopeError(error)) {
+    // The host ended this run's invocation scope, so every later call fails the same way. Stop the
+    // run on the first occurrence instead of failing every remaining issue.
+    throw toInvocationScopeLostError(error);
+  }
 }
 
 function normalizeConfig(value: unknown): GitHubSyncConfig {
@@ -5760,7 +5806,9 @@ function normalizeSyncState(value: unknown): SyncRunState {
   const recentFailures = normalizeSyncFailureLogEntries(record.recentFailures);
 
   return {
-    status: status === 'running' || status === 'success' || status === 'error' || status === 'cancelled' ? status : 'idle',
+    status: status === 'running' || status === 'success' || status === 'error' || status === 'cancelled' || status === 'partial'
+      ? status
+      : 'idle',
     ...(typeof record.message === 'string' ? { message: record.message } : {}),
     ...(typeof record.checkedAt === 'string' ? { checkedAt: record.checkedAt } : {}),
     ...(typeof record.syncedIssuesCount === 'number' ? { syncedIssuesCount: record.syncedIssuesCount } : {}),
@@ -21899,6 +21947,11 @@ function shouldRunScheduledSync(settings: GitHubSyncSettings, scheduledAt?: stri
     return false;
   }
 
+  if (settings.syncState.status === 'partial') {
+    // A run that stopped at its time budget continues at the next scheduled run, not a full interval later.
+    return true;
+  }
+
   if (!settings.syncState.checkedAt) {
     return true;
   }
@@ -22148,6 +22201,72 @@ async function performSync(
     progress: currentProgress
   });
 
+  // Run time budget and resume checkpoint (company-wide scheduled runs only; a project or issue run
+  // is small and keeps its existing all-at-once behavior).
+  const checkpointEnabled = !options.target || options.target.kind === 'company';
+  const runBudget = checkpointEnabled ? new SyncRunBudget() : null;
+  const checkpointStateKey = checkpointKey(targetCompanyId);
+  const savedCheckpoint = checkpointEnabled
+    ? normalizeSyncCheckpoints(await ctx.state.get(SYNC_CHECKPOINT_SCOPE))[checkpointStateKey]
+    : undefined;
+  let pendingCheckpoint: SyncCheckpoint | undefined = savedCheckpoint;
+  let checkpointDirty = false;
+
+  function recordCheckpoint(
+    repositoryUrl: string,
+    phase: SyncCheckpoint['phase'],
+    last?: { id: number; number?: number }
+  ): void {
+    if (!checkpointEnabled) {
+      return;
+    }
+
+    pendingCheckpoint = {
+      repositoryUrl,
+      phase,
+      ...(last ? { lastIssueId: last.id, ...(last.number !== undefined ? { lastIssueNumber: last.number } : {}) } : {}),
+      savedAt: new Date().toISOString()
+    };
+    checkpointDirty = true;
+  }
+
+  // The failed item that carried a scope-expiry error is not "processed": the checkpoint must not skip it.
+  function lastFailureWasScopeLoss(): boolean {
+    const lastFailure = recoverableFailures[recoverableFailures.length - 1];
+    return lastFailure !== undefined && isInvocationScopeError(lastFailure.error);
+  }
+
+  async function saveCheckpoint(): Promise<void> {
+    if (!checkpointEnabled || !checkpointDirty) {
+      return;
+    }
+
+    // The import registry is saved by the run's own end-of-run persist. When it is lost (a host kill or a
+    // lost invocation scope), the resumed run repairs the missing entries from the Paperclip issues'
+    // GitHub URLs instead of creating a second issue.
+    const checkpoints = normalizeSyncCheckpoints(await ctx.state.get(SYNC_CHECKPOINT_SCOPE));
+    if (pendingCheckpoint) {
+      checkpoints[checkpointStateKey] = pendingCheckpoint;
+    } else {
+      delete checkpoints[checkpointStateKey];
+    }
+    await ctx.state.set(SYNC_CHECKPOINT_SCOPE, checkpoints);
+    checkpointDirty = false;
+  }
+
+  async function saveCheckpointBestEffort(): Promise<void> {
+    try {
+      await saveCheckpoint();
+    } catch (error) {
+      ctx.logger.warn('GitHub Sync could not save its resume checkpoint.', { error: getErrorMessage(error) });
+    }
+  }
+
+  async function throwIfSyncStopped(): Promise<void> {
+    await throwIfSyncCancelled();
+    runBudget?.throwIfExhausted();
+  }
+
   async function persistRunImportRegistry(): Promise<void> {
     const freshRegistry = normalizeImportRegistry(await ctx.state.get(IMPORT_REGISTRY_SCOPE));
     const savedRunView = JSON.parse(JSON.stringify(nextRegistry)) as ImportedIssueRecord[];
@@ -22228,6 +22347,7 @@ async function performSync(
     activeRunningSyncState = currentSettings;
     lastProgressPersistedAt = now;
     lastProgressPersistSignature = signature;
+    await saveCheckpoint();
   }
 
   function markTrackedIssueProcessed(mapping: RepositoryMapping, githubIssueId: number): void {
@@ -22426,7 +22546,7 @@ async function performSync(
           trackedIssueCount
         });
       } catch (error) {
-        if (error instanceof SyncCancellationError || isGitHubRateLimitError(error)) {
+        if (error instanceof SyncCancellationError || isGitHubRateLimitError(error) || isRunStoppingBudgetOrScopeError(error)) {
           throw error;
         }
 
@@ -22470,8 +22590,24 @@ async function performSync(
     }
     await persistRunningProgress(true);
 
+    // Resume: skip repositories a previous budget-limited run finished, and continue inside the one it stopped in.
+    const resumeCheckpoint = savedCheckpoint
+      && repositoryPlans.some((candidate) => candidate.repository.url === savedCheckpoint.repositoryUrl)
+      ? savedCheckpoint
+      : undefined;
+    let resumeReached = !resumeCheckpoint;
+
     for (const plan of repositoryPlans) {
-      await throwIfSyncCancelled();
+      const isResumePlan = !resumeReached && plan.repository.url === resumeCheckpoint?.repositoryUrl;
+      if (!resumeReached && !isResumePlan) {
+        continue;
+      }
+      resumeReached = true;
+      if (!isResumePlan) {
+        // The next repository is where a budget stop here resumes.
+        recordCheckpoint(plan.repository.url, 'import');
+      }
+      await throwIfSyncStopped();
 
       try {
         const { mapping, advancedSettings, repository, repositoryIndex, allIssuesById, issues, pullRequestLinks } = plan;
@@ -22563,7 +22699,7 @@ async function performSync(
           }
           await throwIfSyncCancelled();
         } catch (error) {
-          if (error instanceof SyncCancellationError || isGitHubRateLimitError(error)) {
+          if (error instanceof SyncCancellationError || isGitHubRateLimitError(error) || isRunStoppingBudgetOrScopeError(error)) {
             throw error;
           }
 
@@ -22583,8 +22719,19 @@ async function performSync(
         };
         await persistRunningProgress(true);
 
-        for (const [issueIndex, issue] of issues.entries()) {
-          await throwIfSyncCancelled();
+        const resumedPhase = isResumePlan ? resumeCheckpoint?.phase : undefined;
+        const issuesToImport =
+          resumedPhase === 'sync'
+            ? []
+            : resumedPhase === 'import'
+              ? itemsAfterCheckpoint(issues, resumeCheckpoint?.lastIssueId, (candidate) => candidate.id)
+              : issues;
+        if (!isResumePlan) {
+          recordCheckpoint(repository.url, 'import');
+        }
+
+        for (const [issueIndex, issue] of issuesToImport.entries()) {
+          await throwIfSyncStopped();
 
           const createdIssueCountBefore = createdIssueIds.size;
           const skippedIssueCountBefore = skippedIssueIds.size;
@@ -22611,6 +22758,9 @@ async function performSync(
             createdIssuesCount += createdIssueIds.size - createdIssueCountBefore;
             skippedIssuesCount += skippedIssueIds.size - skippedIssueCountBefore;
             markTrackedIssueProcessed(mapping, issue.id);
+            if (!lastFailureWasScopeLoss()) {
+              recordCheckpoint(repository.url, 'import', { id: issue.id, number: issue.number });
+            }
             currentProgress = {
               phase: 'importing',
               totalRepositoryCount: mappings.length,
@@ -22620,11 +22770,14 @@ async function performSync(
               totalIssueCount: totalTrackedIssueCount,
               currentIssueNumber: issue.number
             };
-            await persistRunningProgress(issueIndex === issues.length - 1);
+            await persistRunningProgress(issueIndex === issuesToImport.length - 1);
           }
         }
 
-        const transferReconciliationResult = await reconcileTransferredImportedIssues(ctx, {
+        // A run resuming inside the sync phase already finished the import phase and this step.
+        const transferReconciliationResult = resumedPhase === 'sync'
+          ? { updatedStatusesCount: 0, updatedDescriptionsCount: 0 }
+          : await reconcileTransferredImportedIssues(ctx, {
           octokit,
           sourceMapping: mapping,
           sourceRepository: repository,
@@ -22682,6 +22835,18 @@ async function performSync(
         await persistRunningProgress(true);
         await throwIfSyncCancelled();
 
+        const issuesToSynchronize =
+          resumedPhase === 'sync'
+            ? itemsAfterCheckpoint(
+              importedIssuesForSynchronization,
+              resumeCheckpoint?.lastIssueId,
+              (importedIssue) => importedIssue.githubIssueId
+            )
+            : importedIssuesForSynchronization;
+        if (resumedPhase !== 'sync') {
+          recordCheckpoint(repository.url, 'sync');
+        }
+
         const synchronizationResult = await synchronizePaperclipIssueStatuses(
           ctx,
           octokit,
@@ -22689,7 +22854,7 @@ async function performSync(
           mapping,
           advancedSettings,
           allIssuesById,
-          importedIssuesForSynchronization,
+          issuesToSynchronize,
           createdIssueIds,
           availableLabels,
           paperclipApiBaseUrl,
@@ -22700,7 +22865,7 @@ async function performSync(
           failureContext,
           recoverableFailures,
           async () => persistRunImportRegistry(),
-          throwIfSyncCancelled,
+          throwIfSyncStopped,
           async (params) => {
             const event = {
               companyId: params.companyId,
@@ -22717,6 +22882,12 @@ async function performSync(
           },
           async (progress) => {
             markTrackedIssueProcessed(mapping, progress.githubIssueId);
+            if (!lastFailureWasScopeLoss()) {
+              recordCheckpoint(repository.url, 'sync', {
+                id: progress.githubIssueId,
+                number: progress.currentIssueNumber
+              });
+            }
             currentProgress = {
               phase: 'syncing',
               totalRepositoryCount: mappings.length,
@@ -22769,7 +22940,7 @@ async function performSync(
         );
         updatedStatusesCount += pullRequestSynchronizationResult.updatedStatusesCount;
       } catch (error) {
-        if (error instanceof SyncCancellationError || isGitHubRateLimitError(error)) {
+        if (error instanceof SyncCancellationError || isGitHubRateLimitError(error) || isRunStoppingBudgetOrScopeError(error)) {
           throw error;
         }
 
@@ -22916,7 +23087,7 @@ async function performSync(
         updatedLabelsCount += synchronizationResult.updatedLabelsCount;
         updatedDescriptionsCount += synchronizationResult.updatedDescriptionsCount;
       } catch (error) {
-        if (error instanceof SyncCancellationError || isGitHubRateLimitError(error)) {
+        if (error instanceof SyncCancellationError || isGitHubRateLimitError(error) || isRunStoppingBudgetOrScopeError(error)) {
           throw error;
         }
 
@@ -22996,7 +23167,7 @@ async function performSync(
         );
         updatedStatusesCount += synchronizationResult.updatedStatusesCount;
       } catch (error) {
-        if (error instanceof SyncCancellationError || isGitHubRateLimitError(error)) {
+        if (error instanceof SyncCancellationError || isGitHubRateLimitError(error) || isRunStoppingBudgetOrScopeError(error)) {
           throw error;
         }
 
@@ -23004,6 +23175,11 @@ async function performSync(
         continue;
       }
     }
+
+    // Every repository was traversed, so nothing is left to resume.
+    pendingCheckpoint = undefined;
+    checkpointDirty = checkpointEnabled;
+    await saveCheckpoint();
 
     if (recoverableFailures.length > 0) {
       const primaryFailure = recoverableFailures[0];
@@ -23068,11 +23244,50 @@ async function performSync(
       return next;
     }
 
-    const errorDetails = buildSyncErrorDetails(error, failureContext);
+    if (error instanceof SyncBudgetExhaustedError) {
+      // Not a failure: the run used its time budget. It saved where it stopped and continues next run.
+      await persistRunImportRegistry();
+      await saveCheckpointBestEffort();
+      const stoppedAt = pendingCheckpoint;
+      const next = {
+        ...currentSettings,
+        syncState: createPartialSyncState({
+          message: buildPartialSyncMessage({
+            repositoryUrl: stoppedAt?.repositoryUrl ?? 'the configured repositories',
+            phase: stoppedAt?.phase ?? 'import',
+            completedIssueCount: completedTrackedIssueCount,
+            totalIssueCount: totalTrackedIssueCount,
+            budgetMs: error.budgetMs
+          }),
+          trigger,
+          syncedIssuesCount,
+          createdIssuesCount,
+          skippedIssuesCount,
+          erroredIssuesCount: recoverableFailures.length,
+          progress: currentProgress,
+          recentFailures: buildRecentSyncFailureLogEntries(recoverableFailures)
+        })
+      };
+      await saveSettingsSyncState(ctx, currentSettings, next.syncState, targetCompanyId);
+      await persistRunImportRegistry();
+      return materializeScopedSettings(
+        upsertScopedSyncState(normalizeSettings(currentSettings), next.syncState, targetCompanyId),
+        config,
+        targetCompanyId
+      );
+    }
+
+    // The host ended this run's invocation scope: report one clear error and keep the checkpoint.
+    const scopeLostError = isInvocationScopeError(error) ? toInvocationScopeLostError(error) : null;
+    if (scopeLostError) {
+      await saveCheckpointBestEffort();
+    }
+    const reportedError: unknown = scopeLostError ?? error;
+    const errorDetails = buildSyncErrorDetails(reportedError, failureContext);
     const next = {
       ...currentSettings,
       syncState: createErrorSyncState({
-        message: buildSyncFailureMessage(error, failureContext),
+        message: scopeLostError ? scopeLostError.message : buildSyncFailureMessage(reportedError, failureContext),
         trigger,
         syncedIssuesCount,
         createdIssuesCount,
@@ -23082,7 +23297,7 @@ async function performSync(
         errorDetails,
         recentFailures: appendRecentSyncFailureLogEntry(
           buildRecentSyncFailureLogEntries(recoverableFailures),
-          buildSyncFailureLogEntry(error, failureContext)
+          buildSyncFailureLogEntry(reportedError, failureContext)
         )
       })
     };

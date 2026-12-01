@@ -206,7 +206,7 @@ interface RepositoryMapping {
 }
 
 interface SyncRunState {
-  status: 'idle' | 'running' | 'success' | 'error' | 'cancelled';
+  status: 'idle' | 'running' | 'success' | 'error' | 'cancelled' | 'partial';
   message?: string;
   checkedAt?: string;
   syncedIssuesCount?: number;
@@ -1098,6 +1098,10 @@ function getSyncToastTitle(syncState: SyncRunState): string {
     return isSyncCancellationRequested(syncState) ? 'GitHub sync is stopping' : 'GitHub sync is running';
   }
 
+  if (syncState.status === 'partial') {
+    return 'GitHub sync is catching up';
+  }
+
   return syncState.status === 'error' ? 'GitHub sync needs attention' : 'GitHub sync finished';
 }
 
@@ -1120,7 +1124,7 @@ function getSyncToastTone(syncState: SyncRunState): 'info' | 'error' | 'success'
     return 'info';
   }
 
-  if (syncState.status === 'running' || syncState.status === 'cancelled') {
+  if (syncState.status === 'running' || syncState.status === 'cancelled' || syncState.status === 'partial') {
     return 'info';
   }
 
@@ -7225,6 +7229,10 @@ function getSyncStatus(syncState: SyncRunState, runningSync: boolean, syncUnlock
     return { label: 'Cancelled', tone: 'neutral' };
   }
 
+  if (syncState.status === 'partial') {
+    return { label: 'Catching up', tone: 'info' };
+  }
+
   return { label: 'Ready', tone: 'info' };
 }
 
@@ -7783,6 +7791,15 @@ function getDashboardSummary(params: {
       tone: 'danger',
       title: 'Last sync needs attention',
       body: params.syncState.message ?? 'Open settings to review the latest GitHub sync issue.'
+    };
+  }
+
+  if (params.syncState.status === 'partial') {
+    return {
+      label: 'Catching up',
+      tone: 'info',
+      title: 'Sync is catching up',
+      body: params.syncState.message ?? 'The last GitHub sync stopped at its time budget and continues on the next run.'
     };
   }
 
@@ -14563,6 +14580,7 @@ function useGitHubSyncButtonController(props: {
     syncStateOverride
       ? state.syncState.status === 'cancelled'
         || state.syncState.status === 'success'
+        || state.syncState.status === 'partial'
         || state.syncState.status === 'error'
         || (
           state.syncState.status === 'running'
@@ -14631,6 +14649,7 @@ function useGitHubSyncButtonController(props: {
     if (
       state.syncState.status === 'cancelled'
       || state.syncState.status === 'success'
+      || state.syncState.status === 'partial'
       || state.syncState.status === 'error'
       || (
         state.syncState.status === 'running'
