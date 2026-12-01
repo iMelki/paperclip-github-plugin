@@ -6,7 +6,8 @@ import {
   type CompanyFixture, type SyncStateView
 } from './sync-budget-fixture.ts';
 import {
-  SyncRunBudget, resolveResumePosition, runGroupsAfterCheckpoint, syncNeedsAttention
+  SYNC_LATER_COMPANY_MIN_RESERVE_MS, SYNC_RUN_TIME_BUDGET_MS, SyncRunBudget, resolveResumePosition,
+  runGroupsAfterCheckpoint, syncNeedsAttention
 } from '../src/sync-run-budget.ts';
 
 // Failure carrying across the runs of one catch-up cycle, and several companies sharing one host job.
@@ -81,7 +82,29 @@ test('a partial run without failures is not flagged, a partial run with failures
   assert.equal(syncNeedsAttention({ status: 'success', erroredIssuesCount: 0 }), false);
 });
 
-test('two companies in one host job share one budget: the second gets what is left, not a fresh budget', async () => {
+test('two companies in one host job share one budget: a later company with enough left starts and gets only what is left', async () => {
+  await withTwoCompanies(twoCompanies(1, 4), async (harness, clock, created) => {
+    let jobStart = clock.now;
+    const originalCreate = harness.ctx.issues.create.bind(harness.ctx.issues);
+    harness.ctx.issues.create = async (input) => {
+      assertCallStartedInsideDeadline('a Paperclip call', jobStart, clock.now);
+      return originalCreate(input);
+    };
+    await runScheduledJob(harness, undefined, A);
+    assert.equal(readSyncState(harness, A).status, 'success');
+    // A used 70 s, so B starts with 170 s left (the reserve is 120 s): three 70 s items start inside the job.
+    assert.equal(readSyncState(harness, B).status, 'partial', 'company B had only what was left of the job budget');
+    assert.equal(created.length, 4, 'A took 1 creation, B 3, then the job budget was spent');
+    clock.now += 60_000;
+    jobStart = clock.now;
+    await runScheduledJob(harness, new Date(clock.now + 24 * 60 * 60_000).toISOString(), B);
+    assert.equal(readSyncState(harness, B).status, 'success', JSON.stringify(readSyncState(harness, B)));
+    assert.equal(new Set(created).size, 5, 'every issue of both companies was created exactly once');
+  });
+});
+
+test('a later company with less than the reserve of the job budget left is not started and is reported as deferred', async () => {
+  assert.equal(SYNC_LATER_COMPANY_MIN_RESERVE_MS, SYNC_RUN_TIME_BUDGET_MS / 2);
   await withTwoCompanies(twoCompanies(3, 3), async (harness, clock, created) => {
     let jobStart = clock.now;
     const originalCreate = harness.ctx.issues.create.bind(harness.ctx.issues);
@@ -91,17 +114,23 @@ test('two companies in one host job share one budget: the second gets what is le
     };
     await runScheduledJob(harness, undefined, A);
     assert.equal(readSyncState(harness, A).status, 'success');
-    assert.equal(readSyncState(harness, B).status, 'partial', 'company B had only 30 seconds left in this job');
-    assert.equal(created.length, 4, 'A took 3 creations (210 s), B one more (the first item always runs), then the job stopped');
+    // A used 210 s: 30 s are left, below the 120 s reserve, so B is not started at all.
+    assert.equal(created.length, 3);
+    assert.equal(created.filter((title) => title.startsWith('beta')).length, 0, 'company B was not started');
+    const deferred = harness.logs.filter((entry) => /deferred the remaining companies/i.test(entry.message));
+    assert.equal(deferred.length, 1, 'the deferral is reported in the log');
+    assert.equal(deferred[0].meta?.deferredCompanyId, B);
+    assert.ok(Number(deferred[0].meta?.remainingMs) < SYNC_LATER_COMPANY_MIN_RESERVE_MS);
+
     clock.now += 60_000;
     jobStart = clock.now;
-    await runScheduledJob(harness, new Date(clock.now + 24 * 60 * 60_000).toISOString(), B);
+    await runScheduledJob(harness, undefined, A);
     assert.equal(readSyncState(harness, B).status, 'success', JSON.stringify(readSyncState(harness, B)));
     assert.equal(new Set(created).size, 6, 'every issue of both companies was created exactly once');
   });
 });
 
-test('when the first company uses up the job budget, the second company is not started and goes first next time', async () => {
+test('when the first company uses up the job budget, the second company is not started and runs in a later job, after the first catch-up', async () => {
   await withTwoCompanies(twoCompanies(5, 2), async (harness, clock, created) => {
     const jobStart = clock.now;
     const originalCreate = harness.ctx.issues.create.bind(harness.ctx.issues);

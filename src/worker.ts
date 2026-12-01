@@ -45,6 +45,7 @@ import {
 import { normalizePaperclipHealthResponse, requiresPaperclipBoardAccess } from './paperclip-health.ts';
 import {
   EXTERNAL_LINKS_CHECKPOINT_REPOSITORY,
+  SYNC_LATER_COMPANY_MIN_RESERVE_MS,
   SyncBudgetExhaustedError,
   SyncRunBudget,
   buildCarriedFailureMessage,
@@ -22460,11 +22461,13 @@ async function performSync(
       return undefined;
     }
   });
-  const resumePosition = resolveResumePosition(savedCheckpoint, mappingRepositoryUrls);
+  // A mapping whose URL does not parse is still a position in the list: its raw text names it.
+  const mappingCheckpointUrls = mappings.map((mapping, index) => mappingRepositoryUrls[index] ?? mapping.repositoryUrl);
+  const resumePosition = resolveResumePosition(savedCheckpoint, mappingCheckpointUrls);
   // Repositories before the resume point were finished by an earlier run: they are not listed again.
   const firstPlannedMappingIndex =
     resumePosition.kind === 'repository' ? resumePosition.index : resumePosition.kind === 'external' ? mappings.length : 0;
-  let planningStoppedAtRepositoryUrl: string | undefined;
+  let planningStoppedAtMappingIndex: number | undefined;
 
   try {
     await throwIfSyncCancelled();
@@ -22477,7 +22480,7 @@ async function performSync(
       if (repositoryPlans.length > 0 && runBudget?.isExhausted()) {
         // Planning is where a large company spends its time. Keep the repositories planned so far
         // (they are processed below) and let the next run plan the rest.
-        planningStoppedAtRepositoryUrl = mappingRepositoryUrls[mappingIndex];
+        planningStoppedAtMappingIndex = mappingIndex;
         break;
       }
 
@@ -22638,9 +22641,12 @@ async function performSync(
 
     // Resume: continue inside the repository the previous budget-limited run stopped in.
     const resumeRepositoryUrl = resumePosition.kind === 'repository' ? savedCheckpoint?.repositoryUrl : undefined;
+    // Only the first plan for that repository resumes; a repository mapped twice starts its later plan afresh.
+    let resumePlanTaken = false;
 
     for (const plan of repositoryPlans) {
-      const isResumePlan = plan.repository.url === resumeRepositoryUrl;
+      const isResumePlan: boolean = !resumePlanTaken && plan.repository.url === resumeRepositoryUrl;
+      resumePlanTaken = resumePlanTaken || isResumePlan;
       if (!isResumePlan) {
         // A budget stop before this repository's first item resumes here.
         recordCheckpoint(plan.repository.url, 'import');
@@ -23004,9 +23010,9 @@ async function performSync(
       }
     }
 
-    if (planningStoppedAtRepositoryUrl) {
+    if (planningStoppedAtMappingIndex !== undefined) {
       // Repositories after this one were not planned this run; the next run starts there.
-      recordCheckpoint(planningStoppedAtRepositoryUrl, 'import');
+      recordCheckpoint(mappingCheckpointUrls[planningStoppedAtMappingIndex], 'import');
       throw new SyncBudgetExhaustedError(runBudget?.budgetMs ?? 0);
     }
 
@@ -23018,20 +23024,20 @@ async function performSync(
         savedCheckpoint?.phase === 'external-issues' ? savedCheckpoint.lastItemKey : undefined,
         (link) => link.paperclipIssueId
       );
-    let previousExternalIssueLinkId: string | undefined;
-    if (savedCheckpoint?.phase !== 'external-pull-requests') {
+    // A run resuming inside an external phase keeps the saved item key; only a fresh entry starts keyless.
+    if (savedCheckpoint?.phase !== 'external-issues' && savedCheckpoint?.phase !== 'external-pull-requests') {
       recordCheckpoint(EXTERNAL_LINKS_CHECKPOINT_REPOSITORY, 'external-issues', undefined);
     }
     for (const [externalIssueIndex, issueLink] of externalIssueLinksToSync.entries()) {
-      if (previousExternalIssueLinkId !== undefined) {
-        recordCheckpoint(EXTERNAL_LINKS_CHECKPOINT_REPOSITORY, 'external-issues', { key: previousExternalIssueLinkId });
-      }
-      previousExternalIssueLinkId = issueLink.paperclipIssueId;
       await throwIfSyncStopped();
+      // An item is finished once it was synced, skipped or failed without stopping the run.
+      const markExternalIssueDone = (): void =>
+        recordCheckpoint(EXTERNAL_LINKS_CHECKPOINT_REPOSITORY, 'external-issues', { key: issueLink.paperclipIssueId });
 
       try {
         const companyId = normalizeCompanyId(issueLink.data.companyId);
         if (!companyId) {
+          markExternalIssueDone();
           continue;
         }
 
@@ -23077,6 +23083,7 @@ async function performSync(
         });
         const githubIssue = normalizeGitHubIssueRecord(response.data as GitHubApiIssueRecord);
         if ((response.data as GitHubApiIssueRecord).pull_request) {
+          markExternalIssueDone();
           continue;
         }
 
@@ -23147,6 +23154,9 @@ async function performSync(
           },
           async (progress) => {
             completedTrackedIssueCount += 1;
+            if (!progress.interrupted) {
+              markExternalIssueDone();
+            }
             currentProgress = {
               phase: 'syncing',
               totalRepositoryCount: Math.max(mappings.length, countExternalLinkRepositories(externalSyncWork)),
@@ -23169,14 +23179,10 @@ async function performSync(
         }
 
         recordRecoverableSyncFailure(ctx, recoverableFailures, error, failureContext);
+        markExternalIssueDone();
         continue;
       }
     }
-
-    if (previousExternalIssueLinkId !== undefined) {
-      recordCheckpoint(EXTERNAL_LINKS_CHECKPOINT_REPOSITORY, 'external-issues', { key: previousExternalIssueLinkId });
-    }
-    runBudget?.noteProgress();
 
     const externalPullRequestLinksByCompanyId = new Map<string, GitHubPullRequestLinkRecord[]>();
     for (const pullRequestLink of externalSyncWork.pullRequestLinks) {
@@ -23203,7 +23209,9 @@ async function performSync(
         )
     );
     const externalPullRequestStatusCaches = new Map<string, GitHubPullRequestStatusSnapshotCache>();
-    recordCheckpoint(EXTERNAL_LINKS_CHECKPOINT_REPOSITORY, 'external-pull-requests', undefined);
+    if (savedCheckpoint?.phase !== 'external-pull-requests') {
+      recordCheckpoint(EXTERNAL_LINKS_CHECKPOINT_REPOSITORY, 'external-pull-requests', undefined);
+    }
     await runGroupsAfterCheckpoint({
       groups: externalPullRequestGroups.map(([key, group]) => [key, [group]] as const),
       afterKey: savedCheckpoint?.phase === 'external-pull-requests' ? savedCheckpoint.lastItemKey : undefined,
@@ -26132,10 +26140,6 @@ const plugin = definePlugin({
 
       let syncedATarget = false;
       for (const target of scheduledTargets) {
-        if (syncedATarget && jobBudget.isExhausted()) {
-          // The job's time is spent. The remaining companies are still due and go first on the next run.
-          break;
-        }
         const scopedSettings = await reconcileOrphanedRunningSyncState(ctx, target?.companyId);
         if (
           job.trigger === 'schedule'
@@ -26144,6 +26148,17 @@ const plugin = definePlugin({
             : shouldRunScheduledSync(scopedSettings, job.scheduledAt))
         ) {
           continue;
+        }
+
+        if (syncedATarget && jobBudget.remainingMs() < SYNC_LATER_COMPANY_MIN_RESERVE_MS) {
+          // Too little of the job's time is left to start another company. The remaining companies are
+          // still due; the next job starts them (the target order is fixed, so after this one's catch-up).
+          ctx.logger.info('GitHub Sync deferred the remaining companies of this job: not enough of its time budget is left.', {
+            remainingMs: Math.max(0, jobBudget.remainingMs()),
+            minimumReserveMs: SYNC_LATER_COMPANY_MIN_RESERVE_MS,
+            deferredCompanyId: target?.companyId
+          });
+          break;
         }
 
         syncedATarget = true;

@@ -21,7 +21,9 @@ export const CHECKPOINT_KEY_PREFIX = 'paperclip-github-plugin-sync-checkpoint';
 export const SCOPE_ERROR = 'Plugin "github-sync" is not allowed to perform "issues.get": '
   + 'the worker referenced a missing, expired, or unknown invocation scope';
 export const HOST_JOB_DEADLINE_MS = 5 * 60_000;
-export const START = Date.parse('2026-11-30T10:00:00.000Z');
+// The plugin stamps `checkedAt` with the real clock (`new Date()`), which `Date.now` mocks do not move. Starting
+// the fake clock at the real time keeps the due-checks of later scheduled runs independent of the calendar day.
+export const START = Date.now();
 
 export interface RepoFixture { slug: string; issueCount: number }
 export interface CompanyFixture { companyId: string; projectId: string; repo: RepoFixture }
@@ -29,6 +31,7 @@ export interface FixtureHooks {
   onIssueList?: (slug: string) => void;
   onStatusSnapshot?: () => void;
   onPullFetch?: (slug: string, number: number) => void;
+  onIssueGet?: (slug: string, number: number) => void;
 }
 
 export async function createHarness(companies: CompanyFixture[]) {
@@ -78,6 +81,14 @@ export function githubFixture(repos: RepoFixture[], hooks: FixtureHooks = {}): t
       hooks.onIssueList?.(listing[1]);
       return new Response(JSON.stringify(issuesBySlug.get(listing[1])), { headers: { 'content-type': 'application/json' } });
     }
+    const single = url.pathname.match(/^\/repos\/fixture\/([^/]+)\/issues\/(\d+)$/);
+    if (single) {
+      hooks.onIssueGet?.(single[1], Number(single[2]));
+      return Response.json({
+        id: 90_000 + Number(single[2]), number: Number(single[2]), title: `${single[1]} issue ${single[2]}`, body: 'Synthetic body',
+        html_url: `https://github.com/fixture/${single[1]}/issues/${single[2]}`, state: 'open', comments: 0,
+      });
+    }
     const pull = url.pathname.match(/^\/repos\/fixture\/([^/]+)\/pulls\/(\d+)$/);
     if (pull) {
       hooks.onPullFetch?.(pull[1], Number(pull[2]));
@@ -92,7 +103,7 @@ export function githubFixture(repos: RepoFixture[], hooks: FixtureHooks = {}): t
 
 /** A fake clock for one test: `clock.now` is what `Date.now()` returns. Restore it in `finally`. */
 export function installClock() {
-  const clock = { now: START, restore: () => undefined as void };
+  const clock = { now: Date.now(), restore: () => undefined as void };
   const patch = mock.method(Date, 'now', () => clock.now);
   clock.restore = () => patch.mock.restore();
   return clock;

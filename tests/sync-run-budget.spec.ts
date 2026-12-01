@@ -376,3 +376,166 @@ test('a budget stop right after the last import item resumes before the transfer
     assert.equal((await runScheduledJob(harness)).status, 'success');
   });
 });
+
+// A run resumed inside an external phase must keep the saved item key. The saved position may stay or move
+// forward, never backward, so every checkpoint write of the resumed run carries a key.
+async function seedIssueLinks(
+  harness: Awaited<ReturnType<typeof createHarness>>, clock: ReturnType<typeof installClock>, slug: string, count: number
+) {
+  for (let number = 1; number <= count; number += 1) {
+    const issue = await harness.ctx.issues.create({ companyId: COMPANY, projectId: 'project-budget', title: `Native ${slug} ${number}` });
+    await harness.ctx.entities.upsert({
+      entityType: 'paperclip-github-plugin.issue-link', scopeKind: 'issue', scopeId: issue.id,
+      externalId: `https://github.com/fixture/${slug}/issues/${number}`, title: `Issue ${number}`, status: 'open',
+      data: {
+        companyId: COMPANY, paperclipProjectId: 'project-budget', repositoryUrl: `https://github.com/fixture/${slug}`,
+        githubIssueId: 90_000 + number, githubIssueNumber: number,
+        githubIssueUrl: `https://github.com/fixture/${slug}/issues/${number}`,
+        githubIssueState: 'open', commentsCount: 0, syncedAt: new Date(clock.now).toISOString(),
+      },
+    });
+  }
+}
+
+// Items 1 to 3 finished in the first run, so they are fetched once. The item the budget or the scope loss cut
+// short is fetched again (the work is idempotent), and every item is fetched at least once.
+function assertFinishedItemsSyncedOnce(fetched: number[]) {
+  for (const number of [1, 2, 3]) assert.equal(fetched.filter((n) => n === number).length, 1, `item ${number} was synced again`);
+  assert.deepEqual([...new Set(fetched)].sort((a, b) => a - b), [1, 2, 3, 4, 5, 6]);
+}
+
+const EXTERNAL_PHASES = [
+  { phase: 'external-pull-requests', seed: seedPullRequestLinks, hook: 'onPullFetch' as const },
+  { phase: 'external-issues', seed: seedIssueLinks, hook: 'onIssueGet' as const },
+];
+
+for (const { phase, seed, hook } of EXTERNAL_PHASES) {
+  const resumedRunSetup = async (clock: ReturnType<typeof installClock>) => {
+    const mapped = { slug: 'prs', issueCount: 0 };
+    const fetched: number[] = [];
+    globalThis.fetch = githubFixture([mapped], { [hook]: (_slug: string, number: number) => { fetched.push(number); clock.now += 70_000; } });
+    const harness = await createHarness([{ companyId: COMPANY, projectId: 'project-budget', repo: mapped }]);
+    await seed(harness, clock, 'elsewhere', 6);
+    const first = await runScheduledJob(harness);
+    assert.equal(first.status, 'partial', JSON.stringify(first));
+    const savedKey = readCheckpoints(harness, [COMPANY])[COMPANY]?.lastItemKey;
+    assert.equal(readCheckpoints(harness, [COMPANY])[COMPANY]?.phase, phase);
+    assert.ok(savedKey, 'the first run saved the key of the last finished item');
+    assert.equal(fetched.length, 4);
+    const writes: Array<{ phase?: string; lastItemKey?: string }> = [];
+    const originalSet = harness.ctx.state.set.bind(harness.ctx.state);
+    harness.ctx.state.set = async (scope, value) => {
+      if (scope.stateKey.startsWith(CHECKPOINT_KEY_PREFIX)) writes.push(value as { phase?: string; lastItemKey?: string });
+      return originalSet(scope, value);
+    };
+    clock.now += 60_000;
+    return { harness, fetched, savedKey, writes };
+  };
+
+  test(`a run resumed in ${phase} whose budget is spent at phase start still finishes an item and never saves an earlier key`, async () => {
+    await withFixture([{ slug: 'prs', issueCount: 0 }], undefined, async (clock) => {
+      const { harness, fetched, savedKey, writes } = await resumedRunSetup(clock);
+      const originalResolve = harness.ctx.secrets.resolve.bind(harness.ctx.secrets);
+      harness.ctx.secrets.resolve = async (...args: Parameters<typeof originalResolve>) => {
+        clock.now += 245_000;
+        return originalResolve(...args);
+      };
+      const second = await runScheduledJob(harness);
+      assert.equal(second.status, 'partial', JSON.stringify(second));
+      assert.ok(fetched.length > 4, 'the resumed run finished at least one item');
+      assert.ok(writes.length > 0 && writes.every((write) => write.lastItemKey), `a save lost the key: ${JSON.stringify(writes)}`);
+      const moved = readCheckpoints(harness, [COMPANY])[COMPANY];
+      assert.equal(moved?.phase, phase);
+      assert.ok(moved?.lastItemKey && moved.lastItemKey !== savedKey, 'the saved key moved forward');
+      harness.ctx.secrets.resolve = originalResolve;
+      clock.now += 60_000;
+      assert.equal((await runScheduledJob(harness)).status, 'success');
+      assertFinishedItemsSyncedOnce(fetched);
+    });
+  });
+
+  test(`a scope loss on the first item of a run resumed in ${phase} keeps the earlier saved key`, async () => {
+    await withFixture([{ slug: 'prs', issueCount: 0 }], undefined, async (clock) => {
+      const { harness, fetched, savedKey, writes } = await resumedRunSetup(clock);
+      const originalGet = harness.ctx.issues.get.bind(harness.ctx.issues);
+      let scopeErrors = 0;
+      harness.ctx.issues.get = async () => {
+        scopeErrors += 1;
+        throw new Error(SCOPE_ERROR);
+      };
+      const second = await runScheduledJob(harness, new Date(clock.now + DAY).toISOString());
+      assert.equal(second.status, 'error', JSON.stringify(second));
+      assert.equal(scopeErrors, 1, 'the run stopped at the first scope error');
+      assert.ok(writes.every((write) => write.lastItemKey), `a save lost the key: ${JSON.stringify(writes)}`);
+      const kept = readCheckpoints(harness, [COMPANY])[COMPANY];
+      assert.equal(kept?.phase, phase);
+      assert.equal(kept?.lastItemKey, savedKey, 'the failed first item does not move or drop the saved key');
+      harness.ctx.issues.get = originalGet;
+      const third = await runScheduledJob(harness, new Date(clock.now + 2 * DAY).toISOString());
+      assert.equal(third.status, 'success', JSON.stringify(third));
+      assertFinishedItemsSyncedOnce(fetched);
+    });
+  });
+}
+
+test('a repository mapped to two projects resumes only its first mapping; the second starts from its first issue', async () => {
+  const repo = { slug: 'dup', issueCount: 6 };
+  await withFixture([repo], undefined, async (clock) => {
+    const harness = await createHarness([{ companyId: COMPANY, projectId: 'project-dup-1', repo }]);
+    await harness.performAction('settings.saveRegistration', {
+      companyId: COMPANY,
+      mappings: ['dup-1', 'dup-2'].map((id) => ({
+        id, companyId: COMPANY, paperclipProjectId: `project-${id}`, paperclipProjectName: id, repositoryUrl: 'fixture/dup',
+      })),
+      advancedSettings: { defaultStatus: 'backlog', ignoredIssueAuthorUsernames: [] },
+    });
+    chargeCreates(harness, clock);
+    const issuesByProject = new Map<string, number[]>();
+    const originalCreate = harness.ctx.issues.create.bind(harness.ctx.issues);
+    harness.ctx.issues.create = async (input) => {
+      const { projectId, title } = input as { projectId?: string; title?: string };
+      issuesByProject.set(String(projectId), [...(issuesByProject.get(String(projectId)) ?? []), Number(String(title).split(' ').pop())]);
+      return originalCreate(input);
+    };
+    let last: SyncStateView = { status: '' };
+    for (let run = 0; run < 8 && last.status !== 'success'; run += 1) {
+      last = await runScheduledJob(harness);
+      clock.now += 60_000;
+    }
+    assert.equal(last.status, 'success', JSON.stringify(last));
+    for (const projectId of ['project-dup-1', 'project-dup-2']) {
+      assert.deepEqual(
+        [...(issuesByProject.get(projectId) ?? [])].sort((a, b) => a - b), [1, 2, 3, 4, 5, 6],
+        `${projectId} imported every issue once`
+      );
+    }
+  });
+});
+
+test('budget spent while planning stops at a mapping with an invalid URL: the checkpoint stays and the run is partial', async () => {
+  // Repository a has no issues, so its run has no item that could stop the run before the planning stop.
+  const repos = [{ slug: 'a', issueCount: 0 }, { slug: 'c', issueCount: 1 }];
+  await withFixture(repos, undefined, async (clock) => {
+    globalThis.fetch = githubFixture(repos, { onIssueList: () => { clock.now += 5 * 60_000; } });
+    const harness = await createHarness([{ companyId: COMPANY, projectId: 'project-budget', repo: repos[0] }]);
+    await harness.performAction('settings.saveRegistration', {
+      companyId: COMPANY,
+      mappings: [
+        { id: 'a', companyId: COMPANY, paperclipProjectId: 'project-a', paperclipProjectName: 'a', repositoryUrl: 'fixture/a' },
+        { id: 'bad', companyId: COMPANY, paperclipProjectId: 'project-bad', paperclipProjectName: 'bad', repositoryUrl: 'not a repository' },
+        { id: 'c', companyId: COMPANY, paperclipProjectId: 'project-c', paperclipProjectName: 'c', repositoryUrl: 'fixture/c' },
+      ],
+      advancedSettings: { defaultStatus: 'backlog', ignoredIssueAuthorUsernames: [] },
+    });
+    const first = await runScheduledJob(harness);
+    assert.equal(first.status, 'partial', JSON.stringify(first));
+    const saved = readCheckpoints(harness, [COMPANY])[COMPANY];
+    assert.ok(saved, 'the run that stopped while planning kept its checkpoint');
+    assert.equal(saved?.repositoryUrl, 'not a repository');
+    assert.equal(saved?.phase, 'import');
+    assert.deepEqual(await importedPaperclipTitles(harness, COMPANY), [], 'repository c was not planned in this run');
+    clock.now += 60_000;
+    await runScheduledJob(harness);
+    assert.ok((await importedPaperclipTitles(harness, COMPANY)).includes('c issue 1'), 'the next run planned the repositories after the invalid mapping');
+  });
+});

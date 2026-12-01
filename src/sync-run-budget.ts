@@ -10,6 +10,12 @@ export const HOST_JOB_RPC_TIMEOUT_MS = 5 * 60_000;
 /** Time one sync run may spend working. Kept about a minute below the host job deadline. */
 export const SYNC_RUN_TIME_BUDGET_MS = 4 * 60_000;
 
+/**
+ * A later company of one host job is started only while at least this much of the job's budget is left:
+ * its setup, planning and first item run before any budget check, so a few seconds are not enough.
+ */
+export const SYNC_LATER_COMPANY_MIN_RESERVE_MS = SYNC_RUN_TIME_BUDGET_MS / 2;
+
 /** One state key per company, so concurrent runs of different companies never share a read-modify-write. */
 export function syncCheckpointScope(companyId: string | undefined) {
   return {
@@ -116,6 +122,10 @@ export class SyncRunBudget {
 
   elapsedMs(): number {
     return Date.now() - this.startedAt;
+  }
+
+  remainingMs(): number {
+    return this.budgetMs - this.elapsedMs();
   }
 
   isExhausted(): boolean {
