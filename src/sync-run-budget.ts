@@ -10,21 +10,38 @@ export const HOST_JOB_RPC_TIMEOUT_MS = 5 * 60_000;
 /** Time one sync run may spend working. Kept about a minute below the host job deadline. */
 export const SYNC_RUN_TIME_BUDGET_MS = 4 * 60_000;
 
-export const SYNC_CHECKPOINT_SCOPE = {
-  scopeKind: 'instance' as const,
-  stateKey: 'paperclip-github-plugin-sync-checkpoint'
-};
+/** One state key per company, so concurrent runs of different companies never share a read-modify-write. */
+export function syncCheckpointScope(companyId: string | undefined) {
+  return {
+    scopeKind: 'instance' as const,
+    stateKey: `paperclip-github-plugin-sync-checkpoint:${companyId ?? 'all'}`
+  };
+}
 
-export type SyncCheckpointPhase = 'import' | 'sync';
+/** Phases of one traversal, in the order a run walks them. The `external-*` phases come after every repository. */
+export type SyncCheckpointPhase = 'import' | 'sync' | 'pr-links' | 'external-issues' | 'external-pull-requests';
 
-/** Where a budget-limited run stopped: the repository and the last issue it fully processed. */
+/** `repositoryUrl` of a checkpoint in the phases that run after all repositories. */
+export const EXTERNAL_LINKS_CHECKPOINT_REPOSITORY = 'external-links';
+
+/**
+ * Where a budget-limited run stopped: the repository, the phase, and the last item it fully processed
+ * (a GitHub issue id, or a string key for linked pull request groups and external links). `failureCount`
+ * carries the failed issues of the earlier runs of the same catch-up cycle.
+ */
 export interface SyncCheckpoint {
   repositoryUrl: string;
   phase: SyncCheckpointPhase;
   lastIssueId?: number;
   lastIssueNumber?: number;
+  lastItemKey?: string;
+  failureCount?: number;
   savedAt: string;
 }
+
+const CHECKPOINT_PHASES: readonly SyncCheckpointPhase[] = [
+  'import', 'sync', 'pr-links', 'external-issues', 'external-pull-requests'
+];
 
 export class SyncBudgetExhaustedError extends Error {
   readonly name = 'SyncBudgetExhaustedError';
@@ -81,11 +98,20 @@ export function isRunStoppingBudgetOrScopeError(error: unknown): boolean {
   return error instanceof SyncBudgetExhaustedError || isInvocationScopeError(error);
 }
 
+/**
+ * The time one host job may use. Start it once when the job begins and share it: every run of the job
+ * takes its own `forRun()` view, which shares the clock but guards its own forward progress.
+ */
 export class SyncRunBudget {
-  private readonly startedAt: number;
+  private progressed = false;
 
-  constructor(readonly budgetMs: number = SYNC_RUN_TIME_BUDGET_MS) {
-    this.startedAt = Date.now();
+  constructor(
+    readonly budgetMs: number = SYNC_RUN_TIME_BUDGET_MS,
+    private readonly startedAt: number = Date.now()
+  ) {}
+
+  forRun(): SyncRunBudget {
+    return new SyncRunBudget(this.budgetMs, this.startedAt);
   }
 
   elapsedMs(): number {
@@ -96,8 +122,14 @@ export class SyncRunBudget {
     return this.elapsedMs() >= this.budgetMs;
   }
 
+  /** A run calls this when an item or phase is finished, so the next budget stop cannot be a no-op run. */
+  noteProgress(): void {
+    this.progressed = true;
+  }
+
+  /** Throws once the time is gone, but never before this run finished its first item. */
   throwIfExhausted(): void {
-    if (this.isExhausted()) {
+    if (this.progressed && this.isExhausted()) {
       throw new SyncBudgetExhaustedError(this.budgetMs);
     }
   }
@@ -114,7 +146,7 @@ export function normalizeSyncCheckpoints(value: unknown): Record<string, SyncChe
       continue;
     }
     const record = entry as Record<string, unknown>;
-    const phase = record.phase === 'sync' ? 'sync' : record.phase === 'import' ? 'import' : null;
+    const phase = CHECKPOINT_PHASES.find((candidate) => candidate === record.phase);
     if (typeof record.repositoryUrl !== 'string' || !record.repositoryUrl || !phase) {
       continue;
     }
@@ -123,14 +155,54 @@ export function normalizeSyncCheckpoints(value: unknown): Record<string, SyncChe
       phase,
       ...(typeof record.lastIssueId === 'number' ? { lastIssueId: record.lastIssueId } : {}),
       ...(typeof record.lastIssueNumber === 'number' ? { lastIssueNumber: record.lastIssueNumber } : {}),
+      ...(typeof record.lastItemKey === 'string' ? { lastItemKey: record.lastItemKey } : {}),
+      ...(typeof record.failureCount === 'number' && record.failureCount > 0
+        ? { failureCount: record.failureCount }
+        : {}),
       savedAt: typeof record.savedAt === 'string' ? record.savedAt : new Date(0).toISOString()
     };
   }
   return result;
 }
 
-export function checkpointKey(companyId: string | undefined): string {
-  return companyId ?? '';
+/** Reads the one checkpoint stored under a company's own state key. */
+export function normalizeSyncCheckpoint(value: unknown): SyncCheckpoint | undefined {
+  return normalizeSyncCheckpoints({ checkpoint: value }).checkpoint;
+}
+
+export type ResumePosition =
+  | { kind: 'none' }
+  | { kind: 'repository'; index: number }
+  | { kind: 'external' };
+
+/** Where a run starts: the repository the checkpoint names, the post-repository phases, or the beginning. */
+export function resolveResumePosition(
+  checkpoint: SyncCheckpoint | undefined,
+  repositoryUrls: readonly (string | undefined)[]
+): ResumePosition {
+  if (!checkpoint) {
+    return { kind: 'none' };
+  }
+  if (checkpoint.phase === 'external-issues' || checkpoint.phase === 'external-pull-requests') {
+    return { kind: 'external' };
+  }
+  const index = repositoryUrls.findIndex((url) => url === checkpoint.repositoryUrl);
+  return index < 0 ? { kind: 'none' } : { kind: 'repository', index };
+}
+
+/** Runs `run` for each group after the checkpointed group, checking the stop condition before every group. */
+export async function runGroupsAfterCheckpoint<T>(params: {
+  groups: ReadonlyArray<readonly [string, T[]]>;
+  afterKey: string | undefined;
+  assertNotStopped: () => Promise<void>;
+  run: (key: string, items: T[]) => Promise<void>;
+  onGroupDone: (key: string) => void;
+}): Promise<void> {
+  for (const [key, items] of itemsAfterCheckpoint(params.groups, params.afterKey, (group) => group[0])) {
+    await params.assertNotStopped();
+    await params.run(key, items);
+    params.onGroupDone(key);
+  }
 }
 
 /**
@@ -140,8 +212,8 @@ export function checkpointKey(companyId: string | undefined): string {
  */
 export function itemsAfterCheckpoint<T>(
   items: readonly T[],
-  lastProcessedId: number | undefined,
-  getId: (item: T) => number
+  lastProcessedId: number | string | undefined,
+  getId: (item: T) => number | string
 ): T[] {
   if (lastProcessedId === undefined) {
     return [...items];
@@ -156,9 +228,26 @@ export function buildPartialSyncMessage(params: {
   completedIssueCount: number;
   totalIssueCount: number;
   budgetMs: number;
+  failedIssueCount?: number;
 }): string {
-  const { repositoryUrl, phase, completedIssueCount, totalIssueCount, budgetMs } = params;
+  const { repositoryUrl, phase, completedIssueCount, totalIssueCount, budgetMs, failedIssueCount = 0 } = params;
   const seconds = Math.round(budgetMs / 1000);
-  return `Sync paused after its ${seconds} second time budget (${phase === 'import' ? 'importing' : 'syncing'} ${repositoryUrl}, `
-    + `${completedIssueCount} of ${totalIssueCount} issues done this run). It continues from there on the next scheduled run.`;
+  const where = phase === 'import' ? 'importing' : 'syncing';
+  const failures = failedIssueCount > 0
+    ? ` ${failedIssueCount} issue${failedIssueCount === 1 ? '' : 's'} failed so far in this catch-up cycle; see the failure log.`
+    : '';
+  return `Sync paused after its ${seconds} second time budget (${where} ${repositoryUrl}, `
+    + `${completedIssueCount} of ${totalIssueCount} issues done this run). It continues from there on the next scheduled run.${failures}`;
+}
+
+/** Message for the run that finishes a catch-up cycle after earlier runs of it had failed issues. */
+export function buildCarriedFailureMessage(carriedFailureCount: number): string {
+  return `The catch-up sync finished, but ${carriedFailureCount} issue${carriedFailureCount === 1 ? '' : 's'} `
+    + 'failed in earlier runs of the same cycle. Run a sync again to retry them.';
+}
+
+/** A run that stopped at its time budget still needs attention when issues failed in this catch-up cycle. */
+export function syncNeedsAttention(syncState: { status: string; erroredIssuesCount?: number }): boolean {
+  return syncState.status === 'error'
+    || (syncState.status === 'partial' && (syncState.erroredIssuesCount ?? 0) > 0);
 }

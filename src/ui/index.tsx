@@ -16,6 +16,7 @@ import { GITHUB_SYNC_PLUGIN_ID } from '../kpi-contract.ts';
 import { GitHubProjectBoardConnection } from './project-board-connection.tsx';
 import { parseRepositoryReference, type ParsedRepositoryReference } from '../github-repo.ts';
 import { resolvePaperclipAuthControlsPolicy } from '../paperclip-health.ts';
+import { syncNeedsAttention } from '../sync-run-budget.ts';
 import { normalizeCompanyAssigneeOptionsResponse, type GitHubSyncAssigneeOption } from './assignees.ts';
 import { buildPaperclipUrl, fetchJson, fetchPaperclipHealth, resolveCliAuthPollUrl } from './http.ts';
 import {
@@ -1098,11 +1099,11 @@ function getSyncToastTitle(syncState: SyncRunState): string {
     return isSyncCancellationRequested(syncState) ? 'GitHub sync is stopping' : 'GitHub sync is running';
   }
 
-  if (syncState.status === 'partial') {
+  if (syncState.status === 'partial' && !syncNeedsAttention(syncState)) {
     return 'GitHub sync is catching up';
   }
 
-  return syncState.status === 'error' ? 'GitHub sync needs attention' : 'GitHub sync finished';
+  return syncNeedsAttention(syncState) ? 'GitHub sync needs attention' : 'GitHub sync finished';
 }
 
 function getSyncToastBody(syncState: SyncRunState): string {
@@ -1124,11 +1125,15 @@ function getSyncToastTone(syncState: SyncRunState): 'info' | 'error' | 'success'
     return 'info';
   }
 
+  if (syncNeedsAttention(syncState)) {
+    return 'error';
+  }
+
   if (syncState.status === 'running' || syncState.status === 'cancelled' || syncState.status === 'partial') {
     return 'info';
   }
 
-  return syncState.status === 'error' ? 'error' : 'success';
+  return 'success';
 }
 
 function useSyncCompletionToast(
@@ -7217,7 +7222,7 @@ function getSyncStatus(syncState: SyncRunState, runningSync: boolean, syncUnlock
     return { label: 'Paused', tone: 'warning' };
   }
 
-  if (syncState.status === 'error') {
+  if (syncNeedsAttention(syncState)) {
     return { label: 'Needs attention', tone: 'danger' };
   }
 
@@ -7785,7 +7790,7 @@ function getDashboardSummary(params: {
     };
   }
 
-  if (params.syncState.status === 'error') {
+  if (syncNeedsAttention(params.syncState)) {
     return {
       label: 'Needs attention',
       tone: 'danger',
