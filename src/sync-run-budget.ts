@@ -37,6 +37,12 @@ export const EXTERNAL_LINKS_CHECKPOINT_REPOSITORY = 'external-links';
  */
 export interface SyncCheckpoint {
   repositoryUrl: string;
+  /**
+   * The mapping the run stopped in. One repository can be mapped more than once (to several projects),
+   * so the URL alone does not say which mapping to resume. Absent in checkpoints of older versions and
+   * in the post-repository phases.
+   */
+  mappingId?: string;
   phase: SyncCheckpointPhase;
   lastIssueId?: number;
   lastIssueNumber?: number;
@@ -203,6 +209,7 @@ export function normalizeSyncCheckpoints(value: unknown): Record<string, SyncChe
     }
     result[key] = {
       repositoryUrl: record.repositoryUrl,
+      ...(typeof record.mappingId === 'string' && record.mappingId ? { mappingId: record.mappingId } : {}),
       phase,
       ...(typeof record.lastIssueId === 'number' ? { lastIssueId: record.lastIssueId } : {}),
       ...(typeof record.lastIssueNumber === 'number' ? { lastIssueNumber: record.lastIssueNumber } : {}),
@@ -223,13 +230,29 @@ export function normalizeSyncCheckpoint(value: unknown): SyncCheckpoint | undefi
 
 export type ResumePosition =
   | { kind: 'none' }
-  | { kind: 'repository'; index: number }
+  /**
+   * `resumeItems`: the checkpoint's phase and last item belong to this mapping, so the run continues after
+   * that item. When false the run starts this mapping at its first item.
+   */
+  | { kind: 'repository'; index: number; resumeItems: boolean }
   | { kind: 'external' };
 
-/** Where a run starts: the repository the checkpoint names, the post-repository phases, or the beginning. */
+/**
+ * Where a run starts: the mapping the checkpoint names, the post-repository phases, or the beginning.
+ * `repositoryUrls[i]` and `mappingIds[i]` describe mapping `i`; one repository can be mapped more than once.
+ *
+ * - A checkpoint that names its mapping, and that mapping still has the checkpoint's repository, resumes that
+ *   mapping after its last item, also when the same repository is mapped earlier in the list.
+ * - A checkpoint without a mapping (written by an older version) resumes after its last item only when exactly
+ *   one mapping has its repository.
+ * - Otherwise (the named mapping is gone or changed, or an older checkpoint whose repository is mapped twice)
+ *   the run starts at the first mapping of the repository, at its first item: it may redo work, which is
+ *   safe, and never applies one mapping's position to another, which could skip work.
+ */
 export function resolveResumePosition(
   checkpoint: SyncCheckpoint | undefined,
-  repositoryUrls: readonly (string | undefined)[]
+  repositoryUrls: readonly (string | undefined)[],
+  mappingIds: readonly (string | undefined)[] = []
 ): ResumePosition {
   if (!checkpoint) {
     return { kind: 'none' };
@@ -237,8 +260,20 @@ export function resolveResumePosition(
   if (checkpoint.phase === 'external-issues' || checkpoint.phase === 'external-pull-requests') {
     return { kind: 'external' };
   }
+  if (checkpoint.mappingId) {
+    const exact = repositoryUrls.findIndex(
+      (url, index) => url === checkpoint.repositoryUrl && mappingIds[index] === checkpoint.mappingId
+    );
+    if (exact >= 0) {
+      return { kind: 'repository', index: exact, resumeItems: true };
+    }
+  }
   const index = repositoryUrls.findIndex((url) => url === checkpoint.repositoryUrl);
-  return index < 0 ? { kind: 'none' } : { kind: 'repository', index };
+  if (index < 0) {
+    return { kind: 'none' };
+  }
+  const mappedOnce = repositoryUrls.filter((url) => url === checkpoint.repositoryUrl).length === 1;
+  return { kind: 'repository', index, resumeItems: !checkpoint.mappingId && mappedOnce };
 }
 
 /** Runs `run` for each group after the checkpointed group, checking the stop condition before every group. */
