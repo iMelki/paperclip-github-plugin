@@ -2,13 +2,15 @@ import { spawn } from 'node:child_process';
 import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
-import type { Writable } from 'node:stream';
 
 const FULL_GIT_SHA_PATTERN = /^[0-9a-f]{40}$/i;
 const GITHUB_HOST = 'github.com';
 const MAX_GIT_OUTPUT_BYTES = 1024 * 1024;
 const GIT_COMMAND_TIMEOUT_MS = 5 * 60_000;
-const GIT_CREDENTIAL_HELPER = '!f() { if [ "$1" = get ]; then IFS= read -r password <&3; printf "%s\\n" username=x-access-token "password=$password"; fi; }; f';
+// The token reaches the helper through the git child's environment only. An extra
+// stdio pipe (fd 3) does not survive the Git for Windows sh.exe helper launch.
+export const GIT_CREDENTIAL_TOKEN_ENV = 'PAPERCLIP_GITHUB_PUBLISH_TOKEN';
+const GIT_CREDENTIAL_HELPER = `!f() { if [ "$1" = get ]; then printf "%s\\n" username=x-access-token "password=$${GIT_CREDENTIAL_TOKEN_ENV}"; fi; }; f`;
 
 export interface GitCommandResult {
   stdout: string;
@@ -44,11 +46,12 @@ export interface PublishLocalBranchDependencies {
   runGit?: GitCommandRunner;
 }
 
-const defaultRunGit: GitCommandRunner = async (args, options) => {
+export const defaultRunGit: GitCommandRunner = async (args, options) => {
   return await new Promise<GitCommandResult>((resolvePromise, rejectPromise) => {
     const child = spawn('git', args, {
-      env: options.env,
-      stdio: ['ignore', 'pipe', 'pipe', options.credential ? 'pipe' : 'ignore']
+      env: options.credential ? { ...options.env, [GIT_CREDENTIAL_TOKEN_ENV]: options.credential } : options.env,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true
     });
     let stdout = '';
     let stderr = '';
@@ -95,19 +98,6 @@ const defaultRunGit: GitCommandRunner = async (args, options) => {
       rejectOnce(new Error(`git command timed out after ${GIT_COMMAND_TIMEOUT_MS}ms`));
     }, GIT_COMMAND_TIMEOUT_MS);
     timeout.unref();
-
-    if (options.credential) {
-      const credentialPipe = child.stdio[3] as Writable | null;
-      if (!credentialPipe || typeof credentialPipe.end !== 'function') {
-        rejectOnce(new Error('git credential pipe was not available'));
-        return;
-      }
-      credentialPipe.on('error', (error: NodeJS.ErrnoException) => {
-        if (error.code === 'EPIPE' || error.code === 'ECONNRESET') return;
-        rejectOnce(error);
-      });
-      credentialPipe.end(`${options.credential}\n`);
-    }
   });
 };
 

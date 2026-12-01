@@ -1,7 +1,13 @@
 import { strict as assert } from 'node:assert';
 import test from 'node:test';
 
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
 import {
+  defaultRunGit,
+  GIT_CREDENTIAL_TOKEN_ENV,
   publishLocalBranchForPullRequest,
   type GitCommandRunner
 } from '../src/git-branch-publisher.ts';
@@ -91,7 +97,9 @@ test('publishes the exact local branch tip through a sanitized temporary git dir
   for (const call of authenticatedCalls) {
     assert.equal(call.credential, 'github-secret-value');
     assert.equal(call.env.PAPERCLIP_GITHUB_TOKEN, undefined);
-    assert.match(call.env.GIT_CONFIG_VALUE_1 ?? '', /<&3/);
+    assert.equal(call.env[GIT_CREDENTIAL_TOKEN_ENV], undefined);
+    assert.match(call.env.GIT_CONFIG_VALUE_1 ?? '', new RegExp(`\\$${GIT_CREDENTIAL_TOKEN_ENV}`));
+    assert.doesNotMatch(call.env.GIT_CONFIG_VALUE_1 ?? '', /<&3/);
     assert.doesNotMatch(call.env.GIT_CONFIG_VALUE_1 ?? '', /github-secret-value/);
     assert.equal(call.env.GIT_TERMINAL_PROMPT, '0');
   }
@@ -234,4 +242,50 @@ test('fails when the remote branch readback does not match the requested commit'
     }, { runGit }),
     /remote branch verification failed/i
   );
+});
+
+async function captureAuthenticatedEnvironment(): Promise<NodeJS.ProcessEnv> {
+  const calls: TestGitCall[] = [];
+  await publishLocalBranchForPullRequest({
+    workspacePath: '/srv/example',
+    repositoryUrl: 'https://github.com/paperclipai/example-repo',
+    branchName: 'feature/atomic-pr',
+    expectedCommitSha: COMMIT_SHA,
+    baseBranch: 'main',
+    githubToken: 'github-secret-value'
+  }, {
+    runGit: createSuccessfulRunner(calls)
+  });
+  const call = calls.find((entry) => entry.credential !== undefined);
+  assert.ok(call);
+  return call.env;
+}
+
+// Runs the configured credential helper through real git, the same way fetch and push do.
+// This catches helpers that cannot read the token on a platform, such as fd 3 on Windows.
+async function fillGitHubCredential(credential?: string): Promise<string> {
+  const temporaryHome = await mkdtemp(join(tmpdir(), 'paperclip-credential-helper-test-'));
+  try {
+    const env: NodeJS.ProcessEnv = { ...(await captureAuthenticatedEnvironment()), HOME: temporaryHome, XDG_CONFIG_HOME: temporaryHome };
+    delete env.GIT_ALTERNATE_OBJECT_DIRECTORIES;
+    const alias = '!printf "protocol=https\nhost=github.com\npath=paperclipai/example-repo.git\n\n" | git credential fill';
+    const result = await defaultRunGit(['-c', `alias.paperclip-credential-test=${alias}`, 'paperclip-credential-test'], {
+      env,
+      ...(credential ? { credential } : {})
+    });
+    return result.stdout;
+  } finally {
+    await rm(temporaryHome, { recursive: true, force: true });
+  }
+}
+
+test('the real git credential helper receives the token on this platform', async () => {
+  const stdout = await fillGitHubCredential('github-secret-value');
+  assert.match(stdout, /^username=x-access-token$/m);
+  assert.match(stdout, /^password=github-secret-value$/m);
+});
+
+test('the real git credential helper sends no token when none is provided', async () => {
+  const stdout = await fillGitHubCredential();
+  assert.doesNotMatch(stdout, /github-secret-value/);
 });
