@@ -77,31 +77,72 @@ function errorMessageOf(error: unknown): string {
   return typeof error === 'string' ? error : '';
 }
 
+/** Upper bound on the errors one classification visits, so a huge or hostile error graph stays cheap. */
+const MAX_ERROR_GRAPH_NODES = 256;
+
+/**
+ * Finds the first error in `error`'s graph that matches: the error itself, its `cause` chain, and the
+ * members of any `errors` array (an `AggregateError`, for example one that wraps a failed Paperclip call
+ * together with a failed ledger write). Breadth-first, each node visited once, so cycles terminate.
+ */
+export function findInErrorGraph(error: unknown, matches: (candidate: unknown) => boolean): unknown {
+  const seen = new Set<unknown>();
+  const pending: unknown[] = [error];
+  while (pending.length > 0 && seen.size < MAX_ERROR_GRAPH_NODES) {
+    const current = pending.shift();
+    if (current === undefined || current === null || seen.has(current)) {
+      continue;
+    }
+    seen.add(current);
+    if (matches(current)) {
+      return current;
+    }
+    if (typeof current !== 'object') {
+      continue;
+    }
+    const { cause, errors } = current as { cause?: unknown; errors?: unknown };
+    if (cause !== undefined) {
+      pending.push(cause);
+    }
+    if (Array.isArray(errors)) {
+      pending.push(...errors);
+    }
+  }
+  return undefined;
+}
+
+function isRawInvocationScopeError(candidate: unknown): boolean {
+  return candidate instanceof SyncInvocationScopeLostError
+    || INVOCATION_SCOPE_ERROR_PATTERN.test(errorMessageOf(candidate));
+}
+
 export function isInvocationScopeError(error: unknown): boolean {
   if (error instanceof SyncInvocationScopeLostError) {
     return true;
   }
-  const seen = new Set<unknown>();
-  let current: unknown = error;
-  while (current && !seen.has(current)) {
-    seen.add(current);
-    if (INVOCATION_SCOPE_ERROR_PATTERN.test(errorMessageOf(current))) {
-      return true;
-    }
-    current = current instanceof Error ? (current as { cause?: unknown }).cause : undefined;
-  }
-  return false;
+  return findInErrorGraph(error, isRawInvocationScopeError) !== undefined;
 }
 
 export function toInvocationScopeLostError(error: unknown): SyncInvocationScopeLostError {
-  return error instanceof SyncInvocationScopeLostError
-    ? error
-    : new SyncInvocationScopeLostError(errorMessageOf(error));
+  if (error instanceof SyncInvocationScopeLostError) {
+    return error;
+  }
+  const found = findInErrorGraph(error, isRawInvocationScopeError);
+  if (found instanceof SyncInvocationScopeLostError) {
+    return found;
+  }
+  return new SyncInvocationScopeLostError(errorMessageOf(found ?? error));
+}
+
+/** The budget stop inside `error`, also when it is nested in a `cause` or an `AggregateError`. */
+export function findSyncBudgetExhaustedError(error: unknown): SyncBudgetExhaustedError | undefined {
+  return findInErrorGraph(error, (candidate) => candidate instanceof SyncBudgetExhaustedError) as
+    SyncBudgetExhaustedError | undefined;
 }
 
 /** A run stops on any of these; they are never recorded as one failed issue and skipped past. */
 export function isRunStoppingBudgetOrScopeError(error: unknown): boolean {
-  return error instanceof SyncBudgetExhaustedError || isInvocationScopeError(error);
+  return isInvocationScopeError(error) || findSyncBudgetExhaustedError(error) !== undefined;
 }
 
 /**

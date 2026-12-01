@@ -50,6 +50,7 @@ import {
   SyncRunBudget,
   buildCarriedFailureMessage,
   buildPartialSyncMessage,
+  findSyncBudgetExhaustedError,
   isInvocationScopeError,
   isRunStoppingBudgetOrScopeError,
   itemsAfterCheckpoint,
@@ -5645,6 +5646,12 @@ function recordRecoverableSyncFailure(
   error: unknown,
   context: SyncFailureContext
 ): void {
+  // A budget stop (also one wrapped in a cause or an AggregateError) ends the run; it is never one failed item.
+  const budgetStop = isInvocationScopeError(error) ? undefined : findSyncBudgetExhaustedError(error);
+  if (budgetStop) {
+    throw budgetStop;
+  }
+
   const snapshot = cloneSyncFailureContext(context);
   failures.push({
     error,
@@ -23353,7 +23360,9 @@ async function performSync(
       return next;
     }
 
-    if (error instanceof SyncBudgetExhaustedError) {
+    // A lost scope wins over a budget stop wrapped in the same error: both stop, but only one can still save.
+    const budgetStop = isInvocationScopeError(error) ? undefined : findSyncBudgetExhaustedError(error);
+    if (budgetStop) {
       // The run used its time budget. It saves where it stopped (registry first, then checkpoint, with
       // the cycle's failure count) and continues next run.
       await saveCheckpointBestEffort();
@@ -23367,7 +23376,7 @@ async function performSync(
             phase: stoppedAt?.phase ?? 'import',
             completedIssueCount: completedTrackedIssueCount,
             totalIssueCount: totalTrackedIssueCount,
-            budgetMs: error.budgetMs,
+            budgetMs: budgetStop.budgetMs,
             failedIssueCount
           }),
           trigger,

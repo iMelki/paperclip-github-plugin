@@ -1,6 +1,10 @@
 import { strict as assert } from 'node:assert';
 import test from 'node:test';
 import {
+  SyncBudgetExhaustedError, SyncInvocationScopeLostError, isInvocationScopeError, isRunStoppingBudgetOrScopeError,
+  toInvocationScopeLostError
+} from '../src/sync-run-budget.ts';
+import {
   CHECKPOINT_KEY_PREFIX, REGISTRY_SCOPE, SCOPE_ERROR, createHarness, githubFixture, importedPaperclipTitles,
   installClock, issueTitle, loseScopeForState, readCheckpoints, readSyncState, runScheduledJob,
   assertCallStartedInsideDeadline, type CompanyFixture, type FixtureHooks, type RepoFixture, type SyncStateView
@@ -539,3 +543,144 @@ test('budget spent while planning stops at a mapping with an invalid URL: the ch
     assert.ok((await importedPaperclipTitles(harness, COMPANY)).includes('c issue 1'), 'the next run planned the repositories after the invalid mapping');
   });
 });
+
+// A lost invocation scope must stop the run however the worker wrapped it. A failed issue mutation whose
+// ledger write also fails is rethrown as AggregateError([mutation error, ledger error]); the host's scope
+// error is then a member of the aggregate, not the error itself or its cause.
+const LEDGER_ERROR = 'issue interaction ledger unavailable';
+const LABEL_TOKEN_ERROR = 'Agent token did not verify; obtain fresh credentials and retry';
+
+test('the scope-loss classifier finds the host scope error in causes and aggregate members, and nothing else', () => {
+  const scope = new Error(SCOPE_ERROR);
+  const ledger = new Error(LEDGER_ERROR);
+  const matches: Array<[string, unknown]> = [
+    ['the error itself', scope],
+    ['the stop error', new SyncInvocationScopeLostError(SCOPE_ERROR)],
+    ['a plain string', SCOPE_ERROR],
+    ['its cause', new Error('wrapped', { cause: scope })],
+    ['the first member of a mutation and ledger aggregate', new AggregateError([scope, ledger], 'GitHub Sync mutation failed and its result event could not be persisted.')],
+    ['a later aggregate member', new AggregateError([ledger, scope])],
+    ['an aggregate inside a cause', new Error('outer', { cause: new AggregateError([ledger, scope]) })],
+    ['a cause inside an aggregate member', new AggregateError([ledger, new Error('middle', { cause: scope })])],
+  ];
+  for (const [label, error] of matches) {
+    assert.equal(isInvocationScopeError(error), true, label);
+    assert.equal(isRunStoppingBudgetOrScopeError(error), true, label);
+  }
+
+  const selfCaused = new Error('loops');
+  (selfCaused as { cause?: unknown }).cause = selfCaused;
+  const member = new Error('member');
+  const cyclicAggregate = new AggregateError([member, ledger], 'cyclic');
+  (member as { cause?: unknown }).cause = cyclicAggregate;
+  let longChain: Error = new Error('root');
+  for (let depth = 0; depth < 5_000; depth += 1) longChain = new Error(`level ${depth}`, { cause: longChain });
+  const misses: Array<[string, unknown]> = [
+    ['a self-caused error', selfCaused],
+    ['an aggregate whose member is caused by the aggregate', cyclicAggregate],
+    ['an aggregate of ordinary errors', new AggregateError([ledger, new Error('validation failed')], 'two failures')],
+    ['the label token rejection', new Error(LABEL_TOKEN_ERROR)],
+    ['the label token rejection inside an aggregate', new AggregateError([new Error(LABEL_TOKEN_ERROR), ledger])],
+    ['a very long cause chain without the scope error', longChain],
+    ['nothing', undefined],
+  ];
+  for (const [label, error] of misses) {
+    assert.equal(isInvocationScopeError(error), false, label);
+    assert.equal(isRunStoppingBudgetOrScopeError(error), false, label);
+  }
+
+  const stop = toInvocationScopeLostError(new AggregateError([scope, ledger]));
+  assert.ok(stop instanceof SyncInvocationScopeLostError);
+  assert.equal(stop.rawMessage, SCOPE_ERROR, 'the stop error keeps the host message, not the aggregate message');
+});
+
+test('a budget stop nested in a cause or an aggregate still stops the run', () => {
+  const budget = new SyncBudgetExhaustedError(240_000);
+  assert.equal(isRunStoppingBudgetOrScopeError(new AggregateError([budget, new Error(LEDGER_ERROR)])), true);
+  assert.equal(isRunStoppingBudgetOrScopeError(new Error('wrapped', { cause: budget })), true);
+  assert.equal(isInvocationScopeError(new AggregateError([budget])), false, 'a budget stop is not a lost scope');
+});
+
+// The first run imports five open issues. Then GitHub issues 2 and 4 close, so the next run moves their
+// Paperclip issues to done. Issue 2's status update fails with the host scope error and its ledger write
+// fails too, so the worker throws the AggregateError. Issue 4 is the canary: a run that went on would close it.
+for (const { ledgerAction, shape } of [
+  { ledgerAction: 'status_decision', shape: 'mutation failed and its result event could not be persisted' },
+  { ledgerAction: 'update_issue', shape: 'issue mutation failed and its mutation result could not be persisted' },
+]) {
+  test(`a scope loss wrapped in an AggregateError (${shape}) stops the run at that issue and the next run redoes it once`, async () => {
+    const repo = { slug: 'shut', issueCount: 5 };
+    const closed = new Set<number>();
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = githubFixture([repo], { issueState: (_slug, number) => (closed.has(number) ? 'closed' : 'open') });
+    try {
+      const harness = await createHarness([{ companyId: COMPANY, projectId: 'project-budget', repo }]);
+      assert.equal((await runScheduledJob(harness)).status, 'success');
+      const registry = (harness.getState(REGISTRY_SCOPE) ?? []) as Array<{ githubIssueNumber: number; paperclipIssueId: string }>;
+      const paperclipIdOf = (number: number) => registry.find((entry) => entry.githubIssueNumber === number)?.paperclipIssueId ?? '';
+      const statusOf = async (number: number) => (await harness.ctx.issues.get(paperclipIdOf(number), COMPANY))?.status;
+
+      const updates: string[] = [];
+      const comments: string[] = [];
+      let thrown: unknown;
+      let failUpdate = true;
+      let failLedger = true;
+      const originalUpdate = harness.ctx.issues.update.bind(harness.ctx.issues);
+      const originalComment = harness.ctx.issues.createComment.bind(harness.ctx.issues);
+      const originalUpsert = harness.ctx.entities.upsert.bind(harness.ctx.entities);
+      harness.ctx.issues.update = async (...args: Parameters<typeof originalUpdate>) => {
+        updates.push(args[0]);
+        if (failUpdate) {
+          failUpdate = false;
+          throw new Error(SCOPE_ERROR.replace('issues.get', 'issues.update'));
+        }
+        return originalUpdate(...args);
+      };
+      harness.ctx.issues.createComment = async (...args: Parameters<typeof originalComment>) => {
+        comments.push(args[0]);
+        return originalComment(...args);
+      };
+      harness.ctx.entities.upsert = async (input) => {
+        const data = input.data as { action?: string; outcome?: string } | undefined;
+        if (failLedger && data?.action === ledgerAction && data.outcome === 'failed') {
+          failLedger = false;
+          const error = new Error(LEDGER_ERROR);
+          thrown = error;
+          throw error;
+        }
+        return originalUpsert(input);
+      };
+
+      closed.add(2);
+      closed.add(4);
+      const failed = await runScheduledJob(harness, new Date(Date.now() + DAY).toISOString());
+      assert.ok(thrown, 'the ledger write of the failed mutation was attempted and failed');
+      assert.equal(failed.status, 'error', JSON.stringify(failed));
+      assert.match(failed.message ?? '', /invocation scope/i, 'the run reports the lost scope, not one failed issue');
+      assert.deepEqual(updates, [paperclipIdOf(2)], 'the run stopped at the issue whose scope was lost');
+      assert.equal(await statusOf(4), 'backlog', 'the run did not go on to the next issue');
+      const saved = readCheckpoints(harness, [COMPANY])[COMPANY];
+      assert.equal(saved?.phase, 'sync');
+      assert.equal(saved?.lastIssueNumber, 1, 'the checkpoint did not move past the interrupted issue');
+
+      const recovered = await runScheduledJob(harness, new Date(Date.now() + 2 * DAY).toISOString());
+      assert.equal(await statusOf(4), 'done', 'the next run went on through the rest of the repository');
+      assert.equal(comments.filter((id) => id === paperclipIdOf(2)).length, 1, 'the transition comment was not posted twice');
+      assert.equal((await importedPaperclipTitles(harness, COMPANY)).length, 5, 'no issue was imported twice');
+      if (ledgerAction === 'status_decision') {
+        // The failed mutation was recorded, so the next run retries it and finishes the cycle.
+        assert.equal(recovered.status, 'success', JSON.stringify(recovered));
+        assert.equal(await statusOf(2), 'done');
+        assert.equal(readCheckpoints(harness, [COMPANY])[COMPANY], undefined);
+      } else {
+        // The mutation's outcome was never recorded, so the ledger refuses to repeat it blindly: the next run
+        // reaches the issue again and reports it as one failed issue instead of guessing.
+        assert.equal(recovered.status, 'error', JSON.stringify(recovered));
+        assert.match(JSON.stringify(recovered), /uncertain issue mutation/i);
+        assert.equal(updates.filter((id) => id === paperclipIdOf(2)).length, 1, 'the uncertain mutation was not repeated');
+      }
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+}
