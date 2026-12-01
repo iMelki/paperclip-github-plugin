@@ -232,6 +232,11 @@ interface PaperclipApiOperationFailure {
   status?: number;
   errorMessage?: string;
   requiresAuthentication?: boolean;
+  /**
+   * True when the worker sent a bearer credential and the API answered 401/403 with a JSON error (not a
+   * redirect or sign-in page), so the saved credential itself was rejected. Always paired with requiresAuthentication.
+   */
+  credentialRejected?: boolean;
 }
 
 interface PaperclipApiJsonReadResult<T> {
@@ -788,6 +793,8 @@ class PaperclipLabelSyncError extends Error {
   readonly status?: number;
   readonly paperclipApiBaseUrl?: string;
   readonly requiresAuthentication: boolean;
+  /** True when Paperclip answered the label API with a JSON 401/403 to the saved board access key the worker sent. */
+  readonly credentialRejected: boolean;
   readonly labelNames: string[];
   /** True when the label phase was already blocked for this run, so this issue only needs a counted failure, not another log line. */
   readonly suppressed: boolean;
@@ -810,7 +817,13 @@ class PaperclipLabelSyncError extends Error {
     const location = params.paperclipApiBaseUrl ? ` at ${params.paperclipApiBaseUrl}` : '';
 
     let message: string;
-    if (failure?.requiresAuthentication) {
+    if (failure?.credentialRejected) {
+      const reason = formatPaperclipCredentialRejectionReason(failure.errorMessage);
+      const statusText = failure.status !== undefined ? `HTTP ${failure.status}` : 'HTTP error';
+      message =
+        `Could not map ${labelSubject} because Paperclip${location} rejected the saved board access key (${statusText}${reason ? `: ${reason}` : ''}). `
+        + 'It may have expired or been revoked; reconnect Paperclip board access in plugin settings, then retry sync.';
+    } else if (failure?.requiresAuthentication) {
       message =
         `Could not map ${labelSubject} because the worker reached an authenticated Paperclip API response${location} instead of JSON. `
         + 'Connect Paperclip board access in plugin settings, set Worker Paperclip API URL to a worker-accessible Paperclip API origin, or expose the local Paperclip API to the worker without browser-session auth.';
@@ -833,6 +846,7 @@ class PaperclipLabelSyncError extends Error {
     this.status = failure?.status;
     this.paperclipApiBaseUrl = params.paperclipApiBaseUrl;
     this.requiresAuthentication = Boolean(failure?.requiresAuthentication);
+    this.credentialRejected = Boolean(failure?.credentialRejected);
     this.labelNames = labelNames;
     this.suppressed = Boolean(params.suppressed);
   }
@@ -3506,6 +3520,10 @@ function getSyncFailureSuggestedAction(error: unknown, context: SyncFailureConte
   }
 
   if (isPaperclipLabelSyncError(error)) {
+    if (error.credentialRejected) {
+      return 'Paperclip rejected the saved board access key for the label API. It may have expired or been revoked; reconnect Paperclip board access in plugin settings, then retry sync.';
+    }
+
     if (error.requiresAuthentication || error.status === 401 || error.status === 403) {
       return 'The worker could not reuse the board login session for the Paperclip label API. Connect Paperclip board access in settings, or set Worker Paperclip API URL to a worker-accessible Paperclip API origin, then retry sync.';
     }
@@ -12726,6 +12744,10 @@ function getActivePaperclipApiAuthToken(companyId?: string): string | undefined 
   return typeof token === 'string' && token.trim() ? token.trim() : undefined;
 }
 
+// Responses to requests that carried a bearer credential set by applyPaperclipApiAuthentication. Only the
+// Response objects are kept (weakly); the credential value is never stored here.
+const paperclipApiResponsesWithBearer = new WeakSet<Response>();
+
 function applyPaperclipApiAuthentication(
   init: RequestInit | undefined,
   companyId?: string
@@ -12757,8 +12779,16 @@ async function fetchPaperclipApi(
   // proxy rejects loopback/private IPs such as `127.0.0.1`, but the local
   // Paperclip REST API is intentionally served from the host machine.
   const authenticatedInit = applyPaperclipApiAuthentication(init, options?.companyId);
+  // Only a bearer that applyPaperclipApiAuthentication set itself counts; a caller-provided header does not.
+  const bearerAttached =
+    Boolean(getActivePaperclipApiAuthToken(options?.companyId))
+    && !new Headers(init?.headers ?? undefined).has('authorization');
   try {
-    return await fetch(url, authenticatedInit);
+    const response = await fetch(url, authenticatedInit);
+    if (bearerAttached && response && typeof response === 'object') {
+      paperclipApiResponsesWithBearer.add(response);
+    }
+    return response;
   } catch (error) {
     throw new Error(formatPaperclipApiFetchErrorMessage(error, url, authenticatedInit), {
       cause: error
@@ -12985,6 +13015,48 @@ function buildUnexpectedPaperclipApiPayloadFailure(
   };
 }
 
+const PAPERCLIP_CREDENTIAL_REJECTION_REASON_MAX_LENGTH = 300;
+
+function formatPaperclipCredentialRejectionReason(value: string | undefined): string | undefined {
+  const trimmed = value?.replace(/\s+/g, ' ').trim();
+  if (!trimmed) {
+    return undefined;
+  }
+
+  return trimmed.length > PAPERCLIP_CREDENTIAL_REJECTION_REASON_MAX_LENGTH
+    ? `${trimmed.slice(0, PAPERCLIP_CREDENTIAL_REJECTION_REASON_MAX_LENGTH - 3).trimEnd()}...`
+    : trimmed;
+}
+
+function extractPaperclipApiJsonErrorMessage(value: string): string | undefined {
+  try {
+    return extractPaperclipApiErrorMessage(JSON.parse(value)) ?? undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * A 401/403 counts as a rejected credential only when the worker sent its own bearer and the API answered
+ * with a JSON error directly: a redirect or an HTML (sign-in) page points at a browser-session sign-in instead.
+ */
+function isPaperclipApiCredentialRejection(response: Response, bodyText: string): boolean {
+  if (response.status !== 401 && response.status !== 403) {
+    return false;
+  }
+
+  if (response.redirected || looksLikeHtmlDocument(bodyText) || looksLikeLoginHtmlDocument(bodyText)) {
+    return false;
+  }
+
+  if (!paperclipApiResponsesWithBearer.has(response)) {
+    return false;
+  }
+
+  return isJsonContentType(response.headers.get('content-type'))
+    || extractPaperclipApiJsonErrorMessage(bodyText) !== undefined;
+}
+
 async function readPaperclipApiJsonResponse<T>(
   response: Response,
   options: {
@@ -13007,7 +13079,8 @@ async function readPaperclipApiJsonResponse<T>(
           response.status === 401
           || response.status === 403
           || response.redirected
-          || looksLikeLoginHtmlDocument(trimmed)
+          || looksLikeLoginHtmlDocument(trimmed),
+        ...(isPaperclipApiCredentialRejection(response, trimmed) ? { credentialRejected: true } : {})
       }
     };
   }
@@ -13216,7 +13289,8 @@ function logPaperclipLabelCreateFailure(
     color,
     ...(failure?.status !== undefined ? { status: failure.status } : {}),
     ...(failure?.errorMessage ? { error: failure.errorMessage } : {}),
-    ...(failure?.requiresAuthentication ? { requiresAuthentication: true } : {})
+    ...(failure?.requiresAuthentication ? { requiresAuthentication: true } : {}),
+    ...(failure?.credentialRejected ? { credentialRejected: true } : {})
   });
 }
 
@@ -13383,7 +13457,8 @@ async function listPaperclipLabelsViaApi(
           paperclipApiBaseUrl,
           ...(payloadResult.failure.status !== undefined ? { status: payloadResult.failure.status } : {}),
           ...(payloadResult.failure.errorMessage ? { error: payloadResult.failure.errorMessage } : {}),
-          ...(payloadResult.failure.requiresAuthentication ? { requiresAuthentication: true } : {})
+          ...(payloadResult.failure.requiresAuthentication ? { requiresAuthentication: true } : {}),
+          ...(payloadResult.failure.credentialRejected ? { credentialRejected: true } : {})
         });
       }
       return {
