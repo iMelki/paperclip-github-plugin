@@ -37,6 +37,12 @@ export const EXTERNAL_LINKS_CHECKPOINT_REPOSITORY = 'external-links';
  */
 export interface SyncCheckpoint {
   repositoryUrl: string;
+  /**
+   * The mapping the run stopped in. One repository can be mapped more than once (to several projects),
+   * so the URL alone does not say which mapping to resume. Absent in checkpoints of older versions and
+   * in the post-repository phases.
+   */
+  mappingId?: string;
   phase: SyncCheckpointPhase;
   lastIssueId?: number;
   lastIssueNumber?: number;
@@ -77,31 +83,72 @@ function errorMessageOf(error: unknown): string {
   return typeof error === 'string' ? error : '';
 }
 
+/** Upper bound on the errors one classification visits, so a huge or hostile error graph stays cheap. */
+const MAX_ERROR_GRAPH_NODES = 256;
+
+/**
+ * Finds the first error in `error`'s graph that matches: the error itself, its `cause` chain, and the
+ * members of any `errors` array (an `AggregateError`, for example one that wraps a failed Paperclip call
+ * together with a failed ledger write). Breadth-first, each node visited once, so cycles terminate.
+ */
+export function findInErrorGraph(error: unknown, matches: (candidate: unknown) => boolean): unknown {
+  const seen = new Set<unknown>();
+  const pending: unknown[] = [error];
+  while (pending.length > 0 && seen.size < MAX_ERROR_GRAPH_NODES) {
+    const current = pending.shift();
+    if (current === undefined || current === null || seen.has(current)) {
+      continue;
+    }
+    seen.add(current);
+    if (matches(current)) {
+      return current;
+    }
+    if (typeof current !== 'object') {
+      continue;
+    }
+    const { cause, errors } = current as { cause?: unknown; errors?: unknown };
+    if (cause !== undefined) {
+      pending.push(cause);
+    }
+    if (Array.isArray(errors)) {
+      pending.push(...errors);
+    }
+  }
+  return undefined;
+}
+
+function isRawInvocationScopeError(candidate: unknown): boolean {
+  return candidate instanceof SyncInvocationScopeLostError
+    || INVOCATION_SCOPE_ERROR_PATTERN.test(errorMessageOf(candidate));
+}
+
 export function isInvocationScopeError(error: unknown): boolean {
   if (error instanceof SyncInvocationScopeLostError) {
     return true;
   }
-  const seen = new Set<unknown>();
-  let current: unknown = error;
-  while (current && !seen.has(current)) {
-    seen.add(current);
-    if (INVOCATION_SCOPE_ERROR_PATTERN.test(errorMessageOf(current))) {
-      return true;
-    }
-    current = current instanceof Error ? (current as { cause?: unknown }).cause : undefined;
-  }
-  return false;
+  return findInErrorGraph(error, isRawInvocationScopeError) !== undefined;
 }
 
 export function toInvocationScopeLostError(error: unknown): SyncInvocationScopeLostError {
-  return error instanceof SyncInvocationScopeLostError
-    ? error
-    : new SyncInvocationScopeLostError(errorMessageOf(error));
+  if (error instanceof SyncInvocationScopeLostError) {
+    return error;
+  }
+  const found = findInErrorGraph(error, isRawInvocationScopeError);
+  if (found instanceof SyncInvocationScopeLostError) {
+    return found;
+  }
+  return new SyncInvocationScopeLostError(errorMessageOf(found ?? error));
+}
+
+/** The budget stop inside `error`, also when it is nested in a `cause` or an `AggregateError`. */
+export function findSyncBudgetExhaustedError(error: unknown): SyncBudgetExhaustedError | undefined {
+  return findInErrorGraph(error, (candidate) => candidate instanceof SyncBudgetExhaustedError) as
+    SyncBudgetExhaustedError | undefined;
 }
 
 /** A run stops on any of these; they are never recorded as one failed issue and skipped past. */
 export function isRunStoppingBudgetOrScopeError(error: unknown): boolean {
-  return error instanceof SyncBudgetExhaustedError || isInvocationScopeError(error);
+  return isInvocationScopeError(error) || findSyncBudgetExhaustedError(error) !== undefined;
 }
 
 /**
@@ -162,6 +209,7 @@ export function normalizeSyncCheckpoints(value: unknown): Record<string, SyncChe
     }
     result[key] = {
       repositoryUrl: record.repositoryUrl,
+      ...(typeof record.mappingId === 'string' && record.mappingId ? { mappingId: record.mappingId } : {}),
       phase,
       ...(typeof record.lastIssueId === 'number' ? { lastIssueId: record.lastIssueId } : {}),
       ...(typeof record.lastIssueNumber === 'number' ? { lastIssueNumber: record.lastIssueNumber } : {}),
@@ -182,13 +230,29 @@ export function normalizeSyncCheckpoint(value: unknown): SyncCheckpoint | undefi
 
 export type ResumePosition =
   | { kind: 'none' }
-  | { kind: 'repository'; index: number }
+  /**
+   * `resumeItems`: the checkpoint's phase and last item belong to this mapping, so the run continues after
+   * that item. When false the run starts this mapping at its first item.
+   */
+  | { kind: 'repository'; index: number; resumeItems: boolean }
   | { kind: 'external' };
 
-/** Where a run starts: the repository the checkpoint names, the post-repository phases, or the beginning. */
+/**
+ * Where a run starts: the mapping the checkpoint names, the post-repository phases, or the beginning.
+ * `repositoryUrls[i]` and `mappingIds[i]` describe mapping `i`; one repository can be mapped more than once.
+ *
+ * - A checkpoint that names its mapping, and that mapping still has the checkpoint's repository, resumes that
+ *   mapping after its last item, also when the same repository is mapped earlier in the list.
+ * - A checkpoint without a mapping (written by an older version) resumes after its last item only when exactly
+ *   one mapping has its repository.
+ * - Otherwise (the named mapping is gone or changed, or an older checkpoint whose repository is mapped twice)
+ *   the run starts at the first mapping of the repository, at its first item: it may redo work, which is
+ *   safe, and never applies one mapping's position to another, which could skip work.
+ */
 export function resolveResumePosition(
   checkpoint: SyncCheckpoint | undefined,
-  repositoryUrls: readonly (string | undefined)[]
+  repositoryUrls: readonly (string | undefined)[],
+  mappingIds: readonly (string | undefined)[] = []
 ): ResumePosition {
   if (!checkpoint) {
     return { kind: 'none' };
@@ -196,8 +260,20 @@ export function resolveResumePosition(
   if (checkpoint.phase === 'external-issues' || checkpoint.phase === 'external-pull-requests') {
     return { kind: 'external' };
   }
+  if (checkpoint.mappingId) {
+    const exact = repositoryUrls.findIndex(
+      (url, index) => url === checkpoint.repositoryUrl && mappingIds[index] === checkpoint.mappingId
+    );
+    if (exact >= 0) {
+      return { kind: 'repository', index: exact, resumeItems: true };
+    }
+  }
   const index = repositoryUrls.findIndex((url) => url === checkpoint.repositoryUrl);
-  return index < 0 ? { kind: 'none' } : { kind: 'repository', index };
+  if (index < 0) {
+    return { kind: 'none' };
+  }
+  const mappedOnce = repositoryUrls.filter((url) => url === checkpoint.repositoryUrl).length === 1;
+  return { kind: 'repository', index, resumeItems: !checkpoint.mappingId && mappedOnce };
 }
 
 /** Runs `run` for each group after the checkpointed group, checking the stop condition before every group. */
