@@ -2077,6 +2077,13 @@ async function loadPublicGitHubIssueFixture(
   issueNumber: number,
   fallback: PublicGitHubIssueFixture
 ): Promise<PublicGitHubIssueFixture> {
+  // The live public issue is edited by its owner's Renovate bot, so its body drifts
+  // (for example, the "PR Edited (Blocked)" section disappeared). Default to the pinned
+  // fixture so the assertions stay deterministic; opt in to the live read explicitly.
+  if (process.env.PAPERCLIP_TEST_LIVE_PUBLIC_ISSUE !== '1') {
+    return fallback;
+  }
+
   try {
     const response = await fetchImpl(`https://api.github.com/repos/${owner}/${repo}/issues/${issueNumber}`, {
       headers: {
