@@ -43,6 +43,24 @@ import {
   GITHUB_SYNC_PLUGIN_ID,
 } from './kpi-contract.ts';
 import { normalizePaperclipHealthResponse, requiresPaperclipBoardAccess } from './paperclip-health.ts';
+import {
+  EXTERNAL_LINKS_CHECKPOINT_REPOSITORY,
+  SYNC_LATER_COMPANY_MIN_RESERVE_MS,
+  SyncBudgetExhaustedError,
+  SyncRunBudget,
+  buildCarriedFailureMessage,
+  buildPartialSyncMessage,
+  findSyncBudgetExhaustedError,
+  isInvocationScopeError,
+  isRunStoppingBudgetOrScopeError,
+  itemsAfterCheckpoint,
+  normalizeSyncCheckpoint,
+  resolveResumePosition,
+  runGroupsAfterCheckpoint,
+  syncCheckpointScope,
+  toInvocationScopeLostError,
+  type SyncCheckpoint
+} from './sync-run-budget.ts';
 
 const GITHUB_SYNC_BASE_ORIGIN_KIND = `plugin:${GITHUB_SYNC_PLUGIN_ID}` as const;
 const GITHUB_ISSUE_ORIGIN_KIND = `plugin:${GITHUB_SYNC_PLUGIN_ID}:github-issue` as const;
@@ -215,6 +233,11 @@ interface PaperclipApiOperationFailure {
   status?: number;
   errorMessage?: string;
   requiresAuthentication?: boolean;
+  /**
+   * True when the worker sent a bearer credential and the API answered 401/403 with a JSON error (not a
+   * redirect or sign-in page), so the saved credential itself was rejected. Always paired with requiresAuthentication.
+   */
+  credentialRejected?: boolean;
 }
 
 interface PaperclipApiJsonReadResult<T> {
@@ -350,7 +373,7 @@ interface PaperclipIssueDrawerCommentRecord {
 }
 
 interface SyncRunState {
-  status: 'idle' | 'running' | 'success' | 'error' | 'cancelled';
+  status: 'idle' | 'running' | 'success' | 'error' | 'cancelled' | 'partial';
   message?: string;
   checkedAt?: string;
   syncedIssuesCount?: number;
@@ -771,6 +794,8 @@ class PaperclipLabelSyncError extends Error {
   readonly status?: number;
   readonly paperclipApiBaseUrl?: string;
   readonly requiresAuthentication: boolean;
+  /** True when Paperclip answered the label API with a JSON 401/403 to the saved board access key the worker sent. */
+  readonly credentialRejected: boolean;
   readonly labelNames: string[];
   /** True when the label phase was already blocked for this run, so this issue only needs a counted failure, not another log line. */
   readonly suppressed: boolean;
@@ -793,7 +818,13 @@ class PaperclipLabelSyncError extends Error {
     const location = params.paperclipApiBaseUrl ? ` at ${params.paperclipApiBaseUrl}` : '';
 
     let message: string;
-    if (failure?.requiresAuthentication) {
+    if (failure?.credentialRejected) {
+      const reason = formatPaperclipCredentialRejectionReason(failure.errorMessage);
+      const statusText = failure.status !== undefined ? `HTTP ${failure.status}` : 'HTTP error';
+      message =
+        `Could not map ${labelSubject} because Paperclip${location} rejected the saved board access key (${statusText}${reason ? `: ${reason}` : ''}). `
+        + 'It may have expired or been revoked; reconnect Paperclip board access in plugin settings, then retry sync.';
+    } else if (failure?.requiresAuthentication) {
       message =
         `Could not map ${labelSubject} because the worker reached an authenticated Paperclip API response${location} instead of JSON. `
         + 'Connect Paperclip board access in plugin settings, set Worker Paperclip API URL to a worker-accessible Paperclip API origin, or expose the local Paperclip API to the worker without browser-session auth.';
@@ -816,6 +847,7 @@ class PaperclipLabelSyncError extends Error {
     this.status = failure?.status;
     this.paperclipApiBaseUrl = params.paperclipApiBaseUrl;
     this.requiresAuthentication = Boolean(failure?.requiresAuthentication);
+    this.credentialRejected = Boolean(failure?.credentialRejected);
     this.labelNames = labelNames;
     this.suppressed = Boolean(params.suppressed);
   }
@@ -3489,6 +3521,10 @@ function getSyncFailureSuggestedAction(error: unknown, context: SyncFailureConte
   }
 
   if (isPaperclipLabelSyncError(error)) {
+    if (error.credentialRejected) {
+      return 'Paperclip rejected the saved board access key for the label API. It may have expired or been revoked; reconnect Paperclip board access in plugin settings, then retry sync.';
+    }
+
     if (error.requiresAuthentication || error.status === 401 || error.status === 403) {
       return 'The worker could not reuse the board login session for the Paperclip label API. Connect Paperclip board access in settings, or set Worker Paperclip API URL to a worker-accessible Paperclip API origin, then retry sync.';
     }
@@ -3617,6 +3653,33 @@ function appendRecentSyncFailureLogEntry(
   }
 
   return [...(entries ?? []), entry].slice(-MAX_SYNC_FAILURE_LOG_ENTRIES);
+}
+
+// A run that stopped at its time budget and will continue from its checkpoint. Not an error.
+function createPartialSyncState(params: {
+  message: string;
+  trigger: 'manual' | 'schedule' | 'retry';
+  syncedIssuesCount: number;
+  createdIssuesCount: number;
+  skippedIssuesCount: number;
+  erroredIssuesCount?: number;
+  progress?: SyncProgressState;
+  recentFailures?: SyncFailureLogEntry[];
+}): SyncRunState {
+  const normalizedRecentFailures = normalizeSyncFailureLogEntries(params.recentFailures);
+
+  return {
+    status: 'partial',
+    message: params.message,
+    checkedAt: new Date().toISOString(),
+    syncedIssuesCount: params.syncedIssuesCount,
+    createdIssuesCount: params.createdIssuesCount,
+    skippedIssuesCount: params.skippedIssuesCount,
+    erroredIssuesCount: params.erroredIssuesCount,
+    lastRunTrigger: params.trigger,
+    ...(params.progress ? { progress: normalizeSyncProgress(params.progress) } : {}),
+    ...(normalizedRecentFailures ? { recentFailures: normalizedRecentFailures } : {})
+  };
 }
 
 function createErrorSyncState(params: {
@@ -5601,6 +5664,12 @@ function recordRecoverableSyncFailure(
   error: unknown,
   context: SyncFailureContext
 ): void {
+  // A budget stop (also one wrapped in a cause or an AggregateError) ends the run; it is never one failed item.
+  const budgetStop = isInvocationScopeError(error) ? undefined : findSyncBudgetExhaustedError(error);
+  if (budgetStop) {
+    throw budgetStop;
+  }
+
   const snapshot = cloneSyncFailureContext(context);
   failures.push({
     error,
@@ -5619,6 +5688,12 @@ function recordRecoverableSyncFailure(
     githubIssueNumber: snapshot.githubIssueNumber,
     error: getErrorMessage(error)
   });
+
+  if (isInvocationScopeError(error)) {
+    // The host ended this run's invocation scope, so every later call fails the same way. Stop the
+    // run on the first occurrence instead of failing every remaining issue.
+    throw toInvocationScopeLostError(error);
+  }
 }
 
 function normalizeConfig(value: unknown): GitHubSyncConfig {
@@ -5760,7 +5835,9 @@ function normalizeSyncState(value: unknown): SyncRunState {
   const recentFailures = normalizeSyncFailureLogEntries(record.recentFailures);
 
   return {
-    status: status === 'running' || status === 'success' || status === 'error' || status === 'cancelled' ? status : 'idle',
+    status: status === 'running' || status === 'success' || status === 'error' || status === 'cancelled' || status === 'partial'
+      ? status
+      : 'idle',
     ...(typeof record.message === 'string' ? { message: record.message } : {}),
     ...(typeof record.checkedAt === 'string' ? { checkedAt: record.checkedAt } : {}),
     ...(typeof record.syncedIssuesCount === 'number' ? { syncedIssuesCount: record.syncedIssuesCount } : {}),
@@ -12674,6 +12751,10 @@ function getActivePaperclipApiAuthToken(companyId?: string): string | undefined 
   return typeof token === 'string' && token.trim() ? token.trim() : undefined;
 }
 
+// Responses to requests that carried a bearer credential set by applyPaperclipApiAuthentication. Only the
+// Response objects are kept (weakly); the credential value is never stored here.
+const paperclipApiResponsesWithBearer = new WeakSet<Response>();
+
 function applyPaperclipApiAuthentication(
   init: RequestInit | undefined,
   companyId?: string
@@ -12705,8 +12786,16 @@ async function fetchPaperclipApi(
   // proxy rejects loopback/private IPs such as `127.0.0.1`, but the local
   // Paperclip REST API is intentionally served from the host machine.
   const authenticatedInit = applyPaperclipApiAuthentication(init, options?.companyId);
+  // Only a bearer that applyPaperclipApiAuthentication set itself counts; a caller-provided header does not.
+  const bearerAttached =
+    Boolean(getActivePaperclipApiAuthToken(options?.companyId))
+    && !new Headers(init?.headers ?? undefined).has('authorization');
   try {
-    return await fetch(url, authenticatedInit);
+    const response = await fetch(url, authenticatedInit);
+    if (bearerAttached && response && typeof response === 'object') {
+      paperclipApiResponsesWithBearer.add(response);
+    }
+    return response;
   } catch (error) {
     throw new Error(formatPaperclipApiFetchErrorMessage(error, url, authenticatedInit), {
       cause: error
@@ -12933,6 +13022,48 @@ function buildUnexpectedPaperclipApiPayloadFailure(
   };
 }
 
+const PAPERCLIP_CREDENTIAL_REJECTION_REASON_MAX_LENGTH = 300;
+
+function formatPaperclipCredentialRejectionReason(value: string | undefined): string | undefined {
+  const trimmed = value?.replace(/\s+/g, ' ').trim();
+  if (!trimmed) {
+    return undefined;
+  }
+
+  return trimmed.length > PAPERCLIP_CREDENTIAL_REJECTION_REASON_MAX_LENGTH
+    ? `${trimmed.slice(0, PAPERCLIP_CREDENTIAL_REJECTION_REASON_MAX_LENGTH - 3).trimEnd()}...`
+    : trimmed;
+}
+
+function extractPaperclipApiJsonErrorMessage(value: string): string | undefined {
+  try {
+    return extractPaperclipApiErrorMessage(JSON.parse(value)) ?? undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * A 401/403 counts as a rejected credential only when the worker sent its own bearer and the API answered
+ * with a JSON error directly: a redirect or an HTML (sign-in) page points at a browser-session sign-in instead.
+ */
+function isPaperclipApiCredentialRejection(response: Response, bodyText: string): boolean {
+  if (response.status !== 401 && response.status !== 403) {
+    return false;
+  }
+
+  if (response.redirected || looksLikeHtmlDocument(bodyText) || looksLikeLoginHtmlDocument(bodyText)) {
+    return false;
+  }
+
+  if (!paperclipApiResponsesWithBearer.has(response)) {
+    return false;
+  }
+
+  return isJsonContentType(response.headers.get('content-type'))
+    || extractPaperclipApiJsonErrorMessage(bodyText) !== undefined;
+}
+
 async function readPaperclipApiJsonResponse<T>(
   response: Response,
   options: {
@@ -12955,7 +13086,8 @@ async function readPaperclipApiJsonResponse<T>(
           response.status === 401
           || response.status === 403
           || response.redirected
-          || looksLikeLoginHtmlDocument(trimmed)
+          || looksLikeLoginHtmlDocument(trimmed),
+        ...(isPaperclipApiCredentialRejection(response, trimmed) ? { credentialRejected: true } : {})
       }
     };
   }
@@ -13164,7 +13296,8 @@ function logPaperclipLabelCreateFailure(
     color,
     ...(failure?.status !== undefined ? { status: failure.status } : {}),
     ...(failure?.errorMessage ? { error: failure.errorMessage } : {}),
-    ...(failure?.requiresAuthentication ? { requiresAuthentication: true } : {})
+    ...(failure?.requiresAuthentication ? { requiresAuthentication: true } : {}),
+    ...(failure?.credentialRejected ? { credentialRejected: true } : {})
   });
 }
 
@@ -13331,7 +13464,8 @@ async function listPaperclipLabelsViaApi(
           paperclipApiBaseUrl,
           ...(payloadResult.failure.status !== undefined ? { status: payloadResult.failure.status } : {}),
           ...(payloadResult.failure.errorMessage ? { error: payloadResult.failure.errorMessage } : {}),
-          ...(payloadResult.failure.requiresAuthentication ? { requiresAuthentication: true } : {})
+          ...(payloadResult.failure.requiresAuthentication ? { requiresAuthentication: true } : {}),
+          ...(payloadResult.failure.credentialRejected ? { credentialRejected: true } : {})
         });
       }
       return {
@@ -15417,6 +15551,8 @@ async function synchronizePaperclipIssueStatuses(
     completedIssueCount: number;
     totalIssueCount: number;
     currentIssueNumber?: number;
+    /** True when an error that stops the run is propagating out of this issue: it is not finished. */
+    interrupted?: boolean;
   }) => Promise<void>
 ): Promise<{
   updatedStatusesCount: number;
@@ -15459,6 +15595,7 @@ async function synchronizePaperclipIssueStatuses(
       }
 
       const githubIssue = allIssuesById.get(importedIssue.githubIssueId);
+      let interrupted = false;
 
       try {
         if (!githubIssue) {
@@ -15972,11 +16109,13 @@ async function synchronizePaperclipIssueStatuses(
         });
       }
     } catch (error) {
+      interrupted = true;
       if (isGitHubRateLimitError(error)) {
         throw error;
       }
 
       recordRecoverableSyncFailure(ctx, failures, error, syncFailureContext);
+      interrupted = false;
       continue;
     } finally {
       completedIssueCount += 1;
@@ -15986,7 +16125,8 @@ async function synchronizePaperclipIssueStatuses(
           githubIssueId: importedIssue.githubIssueId,
           completedIssueCount,
           totalIssueCount,
-          currentIssueNumber: githubIssue?.number ?? importedIssue.githubIssueNumber
+          currentIssueNumber: githubIssue?.number ?? importedIssue.githubIssueNumber,
+          interrupted
         });
       }
     }
@@ -21899,6 +22039,11 @@ function shouldRunScheduledSync(settings: GitHubSyncSettings, scheduledAt?: stri
     return false;
   }
 
+  if (settings.syncState.status === 'partial') {
+    // A run that stopped at its time budget continues at the next scheduled run, not a full interval later.
+    return true;
+  }
+
   if (!settings.syncState.checkedAt) {
     return true;
   }
@@ -22005,6 +22150,7 @@ async function performSync(
     resolvedToken?: string;
     target?: ResolvedSyncTarget;
     externalSyncWork?: ExternalGitHubLinkSyncWork;
+    budget?: SyncRunBudget;
   } = {}
 ) {
   const targetCompanyId = normalizeCompanyId(options.target?.companyId);
@@ -22148,6 +22294,85 @@ async function performSync(
     progress: currentProgress
   });
 
+  // Run time budget and resume checkpoint (company-wide runs only; a project or issue run is small and
+  // keeps its existing all-at-once behavior). The budget clock belongs to the host job, not to this run.
+  const checkpointEnabled = !options.target || options.target.kind === 'company';
+  const runBudget = checkpointEnabled ? (options.budget ?? new SyncRunBudget()).forRun() : null;
+  const checkpointScope = syncCheckpointScope(targetCompanyId);
+  const savedCheckpoint = checkpointEnabled
+    ? normalizeSyncCheckpoint(await ctx.state.get(checkpointScope))
+    : undefined;
+  // Failed issues of the earlier runs of this catch-up cycle; reported with this run's own. A lost
+  // invocation scope is a stop, not a failed issue: that issue is not skipped and is tried again.
+  const carriedFailureCount = savedCheckpoint?.failureCount ?? 0;
+  const cycleFailureCount = (): number =>
+    carriedFailureCount + recoverableFailures.filter((failure) => !isInvocationScopeError(failure.error)).length;
+  let pendingCheckpoint: SyncCheckpoint | undefined = savedCheckpoint;
+  let checkpointDirty = false;
+
+  // `mappingId` names the mapping of a repository phase: one repository can be mapped more than once.
+  function recordCheckpoint(
+    repositoryUrl: string,
+    phase: SyncCheckpoint['phase'],
+    last?: { id?: number; number?: number; key?: string },
+    mappingId?: string
+  ): void {
+    if (!checkpointEnabled) {
+      return;
+    }
+
+    pendingCheckpoint = {
+      repositoryUrl,
+      ...(mappingId ? { mappingId } : {}),
+      phase,
+      ...(last?.id !== undefined ? { lastIssueId: last.id } : {}),
+      ...(last?.number !== undefined ? { lastIssueNumber: last.number } : {}),
+      ...(last?.key !== undefined ? { lastItemKey: last.key } : {}),
+      savedAt: new Date().toISOString()
+    };
+    checkpointDirty = true;
+    if (last) {
+      runBudget?.noteProgress();
+    }
+  }
+
+  async function saveCheckpoint(): Promise<void> {
+    if (!checkpointEnabled || !checkpointDirty) {
+      return;
+    }
+
+    // The import registry goes first: a saved checkpoint never runs ahead of the registry entries
+    // of the issues it says are done. An unchanged registry needs no save.
+    if (JSON.stringify(nextRegistry) !== JSON.stringify(runRegistryBaseline)) {
+      await persistRunImportRegistry();
+    }
+    const failureCount = cycleFailureCount();
+    if (pendingCheckpoint) {
+      await ctx.state.set(checkpointScope, { ...pendingCheckpoint, ...(failureCount > 0 ? { failureCount } : {}) });
+    } else {
+      await ctx.state.delete(checkpointScope);
+    }
+    checkpointDirty = false;
+  }
+
+  async function saveCheckpointBestEffort(): Promise<void> {
+    try {
+      checkpointDirty = checkpointDirty || pendingCheckpoint !== undefined;
+      if (checkpointDirty) {
+        await saveCheckpoint();
+      } else {
+        await persistRunImportRegistry();
+      }
+    } catch (error) {
+      ctx.logger.warn('GitHub Sync could not save its resume checkpoint.', { error: getErrorMessage(error) });
+    }
+  }
+
+  async function throwIfSyncStopped(): Promise<void> {
+    await throwIfSyncCancelled();
+    runBudget?.throwIfExhausted();
+  }
+
   async function persistRunImportRegistry(): Promise<void> {
     const freshRegistry = normalizeImportRegistry(await ctx.state.get(IMPORT_REGISTRY_SCOPE));
     const savedRunView = JSON.parse(JSON.stringify(nextRegistry)) as ImportedIssueRecord[];
@@ -22228,6 +22453,7 @@ async function performSync(
     activeRunningSyncState = currentSettings;
     lastProgressPersistedAt = now;
     lastProgressPersistSignature = signature;
+    await saveCheckpoint();
   }
 
   function markTrackedIssueProcessed(mapping: RepositoryMapping, githubIssueId: number): void {
@@ -22308,12 +22534,44 @@ async function performSync(
   }
 
   const repositoryPlans: RepositorySyncPlan[] = [];
+  async function persistRemoteActionRegistry(): Promise<void> {
+    const compacted = normalizeRemoteActionRegistry(remoteActionRegistry);
+    remoteActionRegistry.splice(0, remoteActionRegistry.length, ...compacted);
+    await ctx.state.set(REMOTE_ACTION_REGISTRY_SCOPE, remoteActionRegistry);
+  }
+  const mappingRepositoryUrls = mappings.map((mapping) => {
+    try {
+      return requireRepositoryReference(mapping.repositoryUrl).url;
+    } catch {
+      return undefined;
+    }
+  });
+  // A mapping whose URL does not parse is still a position in the list: its raw text names it.
+  const mappingCheckpointUrls = mappings.map((mapping, index) => mappingRepositoryUrls[index] ?? mapping.repositoryUrl);
+  const resumePosition = resolveResumePosition(
+    savedCheckpoint,
+    mappingCheckpointUrls,
+    mappings.map((mapping) => mapping.id)
+  );
+  // Repositories before the resume point were finished by an earlier run: they are not listed again.
+  const firstPlannedMappingIndex =
+    resumePosition.kind === 'repository' ? resumePosition.index : resumePosition.kind === 'external' ? mappings.length : 0;
+  let planningStoppedAtMappingIndex: number | undefined;
 
   try {
     await throwIfSyncCancelled();
 
     for (const [mappingIndex, mapping] of mappings.entries()) {
+      if (mappingIndex < firstPlannedMappingIndex) {
+        continue;
+      }
       await throwIfSyncCancelled();
+      if (repositoryPlans.length > 0 && runBudget?.isExhausted()) {
+        // Planning is where a large company spends its time. Keep the repositories planned so far
+        // (they are processed below) and let the next run plan the rest.
+        planningStoppedAtMappingIndex = mappingIndex;
+        break;
+      }
 
       try {
         const repository = requireRepositoryReference(mapping.repositoryUrl);
@@ -22426,7 +22684,7 @@ async function performSync(
           trackedIssueCount
         });
       } catch (error) {
-        if (error instanceof SyncCancellationError || isGitHubRateLimitError(error)) {
+        if (error instanceof SyncCancellationError || isGitHubRateLimitError(error) || isRunStoppingBudgetOrScopeError(error)) {
           throw error;
         }
 
@@ -22470,8 +22728,20 @@ async function performSync(
     }
     await persistRunningProgress(true);
 
+    // Resume: continue inside the mapping the previous budget-limited run stopped in. The plan is picked
+    // by its position in the mapping list, not by URL: a repository mapped twice has two plans, and a
+    // cursor saved in the second must not be applied to the first.
+    const resumeRepositoryIndex =
+      resumePosition.kind === 'repository' && resumePosition.resumeItems ? resumePosition.index + 1 : undefined;
+
     for (const plan of repositoryPlans) {
-      await throwIfSyncCancelled();
+      const isResumePlan: boolean =
+        plan.repositoryIndex === resumeRepositoryIndex && plan.repository.url === savedCheckpoint?.repositoryUrl;
+      if (!isResumePlan) {
+        // A budget stop before this mapping's first item resumes here.
+        recordCheckpoint(plan.repository.url, 'import', undefined, plan.mapping.id);
+      }
+      await throwIfSyncStopped();
 
       try {
         const { mapping, advancedSettings, repository, repositoryIndex, allIssuesById, issues, pullRequestLinks } = plan;
@@ -22554,6 +22824,7 @@ async function performSync(
           }
 
           for (const entry of openLinkedPullRequestNumbersByRepository.values()) {
+            await throwIfSyncStopped();
             await warmGitHubPullRequestStatusCache(
               octokit,
               entry.repository,
@@ -22563,7 +22834,7 @@ async function performSync(
           }
           await throwIfSyncCancelled();
         } catch (error) {
-          if (error instanceof SyncCancellationError || isGitHubRateLimitError(error)) {
+          if (error instanceof SyncCancellationError || isGitHubRateLimitError(error) || isRunStoppingBudgetOrScopeError(error)) {
             throw error;
           }
 
@@ -22583,11 +22854,21 @@ async function performSync(
         };
         await persistRunningProgress(true);
 
-        for (const [issueIndex, issue] of issues.entries()) {
-          await throwIfSyncCancelled();
+        const resumedPhase = isResumePlan ? savedCheckpoint?.phase : undefined;
+        const importFinished = resumedPhase === 'sync' || resumedPhase === 'pr-links';
+        const issuesToImport = importFinished
+          ? []
+          : resumedPhase === 'import'
+            ? itemsAfterCheckpoint(issues, savedCheckpoint?.lastIssueId, (candidate) => candidate.id)
+            : issues;
+
+        for (const [issueIndex, issue] of issuesToImport.entries()) {
+          await throwIfSyncStopped();
 
           const createdIssueCountBefore = createdIssueIds.size;
           const skippedIssueCountBefore = skippedIssueIds.size;
+          // Only an issue that finished (or failed recoverably) moves the checkpoint past itself.
+          let issueFinished = false;
 
           try {
             await ensurePaperclipIssueImported(
@@ -22605,12 +22886,17 @@ async function performSync(
               skippedIssueIds,
               failureContext
             );
+            issueFinished = true;
           } catch (error) {
             recordRecoverableSyncFailure(ctx, recoverableFailures, error, failureContext);
+            issueFinished = true;
           } finally {
             createdIssuesCount += createdIssueIds.size - createdIssueCountBefore;
             skippedIssuesCount += skippedIssueIds.size - skippedIssueCountBefore;
             markTrackedIssueProcessed(mapping, issue.id);
+            if (issueFinished) {
+              recordCheckpoint(repository.url, 'import', { id: issue.id, number: issue.number }, mapping.id);
+            }
             currentProgress = {
               phase: 'importing',
               totalRepositoryCount: mappings.length,
@@ -22620,11 +22906,17 @@ async function performSync(
               totalIssueCount: totalTrackedIssueCount,
               currentIssueNumber: issue.number
             };
-            await persistRunningProgress(issueIndex === issues.length - 1);
+            await persistRunningProgress(issueIndex === issuesToImport.length - 1);
           }
         }
 
-        const transferReconciliationResult = await reconcileTransferredImportedIssues(ctx, {
+        // A run resuming inside the sync phase already finished the import phase and this step.
+        if (!importFinished) {
+          await throwIfSyncStopped();
+        }
+        const transferReconciliationResult = importFinished
+          ? { updatedStatusesCount: 0, updatedDescriptionsCount: 0 }
+          : await reconcileTransferredImportedIssues(ctx, {
           octokit,
           sourceMapping: mapping,
           sourceRepository: repository,
@@ -22662,6 +22954,7 @@ async function performSync(
                 );
 
         if (newlyImportedIssuesForMaintainerWarmup.length > 0) {
+          await throwIfSyncStopped();
           await warmGitHubRepositoryMaintainerCache({
             octokit,
             repository,
@@ -22682,6 +22975,20 @@ async function performSync(
         await persistRunningProgress(true);
         await throwIfSyncCancelled();
 
+        const issuesToSynchronize =
+          resumedPhase === 'pr-links'
+            ? []
+            : resumedPhase === 'sync'
+              ? itemsAfterCheckpoint(
+                importedIssuesForSynchronization,
+                savedCheckpoint?.lastIssueId,
+                (importedIssue) => importedIssue.githubIssueId
+              )
+              : importedIssuesForSynchronization;
+        if (resumedPhase !== 'sync' && resumedPhase !== 'pr-links') {
+          recordCheckpoint(repository.url, 'sync', undefined, mapping.id);
+        }
+
         const synchronizationResult = await synchronizePaperclipIssueStatuses(
           ctx,
           octokit,
@@ -22689,7 +22996,7 @@ async function performSync(
           mapping,
           advancedSettings,
           allIssuesById,
-          importedIssuesForSynchronization,
+          issuesToSynchronize,
           createdIssueIds,
           availableLabels,
           paperclipApiBaseUrl,
@@ -22700,7 +23007,7 @@ async function performSync(
           failureContext,
           recoverableFailures,
           async () => persistRunImportRegistry(),
-          throwIfSyncCancelled,
+          throwIfSyncStopped,
           async (params) => {
             const event = {
               companyId: params.companyId,
@@ -22717,6 +23024,12 @@ async function performSync(
           },
           async (progress) => {
             markTrackedIssueProcessed(mapping, progress.githubIssueId);
+            if (!progress.interrupted) {
+              recordCheckpoint(repository.url, 'sync', {
+                id: progress.githubIssueId,
+                number: progress.currentIssueNumber
+              }, mapping.id);
+            }
             currentProgress = {
               phase: 'syncing',
               totalRepositoryCount: mappings.length,
@@ -22735,41 +23048,50 @@ async function performSync(
         updatedLabelsCount += synchronizationResult.updatedLabelsCount;
         updatedDescriptionsCount += synchronizationResult.updatedDescriptionsCount;
 
-        const pullRequestSynchronizationResult = await synchronizePaperclipPullRequestIssueStatuses(
-          ctx,
-          octokit,
-          mapping,
-          advancedSettings,
-          pullRequestLinks,
-          paperclipApiBaseUrl,
-          pullRequestStatusCache,
-          failureContext,
-          recoverableFailures,
-          remoteActionRegistry,
-          async () => {
-            const compacted = normalizeRemoteActionRegistry(remoteActionRegistry);
-            remoteActionRegistry.splice(0, remoteActionRegistry.length, ...compacted);
-            await ctx.state.set(REMOTE_ACTION_REGISTRY_SCOPE, remoteActionRegistry);
-          },
-          throwIfSyncCancelled,
-          async (progress) => {
-            markTrackedPullRequestIssueProcessed(mapping, progress.pullRequestLink);
-            const pullRequestRepository = requireRepositoryReference(progress.pullRequestLink.data.repositoryUrl);
-            currentProgress = {
-              phase: 'syncing',
-              totalRepositoryCount: mappings.length,
-              currentRepositoryIndex: repositoryIndex,
-              currentRepositoryUrl: repository.url,
-              completedIssueCount: completedTrackedIssueCount,
-              totalIssueCount: totalTrackedIssueCount,
-              detailLabel: `Synced pull request #${progress.pullRequestLink.data.githubPullRequestNumber} in ${pullRequestRepository.owner}/${pullRequestRepository.repo}.`
-            };
-            await persistRunningProgress(progress.completedIssueCount === progress.totalIssueCount);
+        if (resumedPhase !== 'pr-links') {
+          recordCheckpoint(repository.url, 'pr-links', undefined, mapping.id);
+        }
+        await runGroupsAfterCheckpoint({
+          groups: [...groupGitHubPullRequestLinksByPaperclipIssue(pullRequestLinks).entries()],
+          afterKey: resumedPhase === 'pr-links' ? savedCheckpoint?.lastItemKey : undefined,
+          assertNotStopped: throwIfSyncStopped,
+          onGroupDone: (key) => recordCheckpoint(repository.url, 'pr-links', { key }, mapping.id),
+          run: async (_key, groupLinks) => {
+            const pullRequestSynchronizationResult = await synchronizePaperclipPullRequestIssueStatuses(
+              ctx,
+              octokit,
+              mapping,
+              advancedSettings,
+              groupLinks,
+              paperclipApiBaseUrl,
+              pullRequestStatusCache,
+              failureContext,
+              recoverableFailures,
+              remoteActionRegistry,
+              persistRemoteActionRegistry,
+              throwIfSyncCancelled,
+              async (progress) => {
+                markTrackedPullRequestIssueProcessed(mapping, progress.pullRequestLink);
+                const pullRequestRepository = requireRepositoryReference(progress.pullRequestLink.data.repositoryUrl);
+                currentProgress = {
+                  phase: 'syncing',
+                  totalRepositoryCount: mappings.length,
+                  currentRepositoryIndex: repositoryIndex,
+                  currentRepositoryUrl: repository.url,
+                  completedIssueCount: completedTrackedIssueCount,
+                  totalIssueCount: totalTrackedIssueCount,
+                  detailLabel: `Synced pull request #${progress.pullRequestLink.data.githubPullRequestNumber} in ${pullRequestRepository.owner}/${pullRequestRepository.repo}.`
+                };
+                await persistRunningProgress(progress.completedIssueCount === progress.totalIssueCount);
+              }
+            );
+            updatedStatusesCount += pullRequestSynchronizationResult.updatedStatusesCount;
           }
-        );
-        updatedStatusesCount += pullRequestSynchronizationResult.updatedStatusesCount;
+        });
+        // The repository is finished: a budget stop from here on resumes at the next one.
+        runBudget?.noteProgress();
       } catch (error) {
-        if (error instanceof SyncCancellationError || isGitHubRateLimitError(error)) {
+        if (error instanceof SyncCancellationError || isGitHubRateLimitError(error) || isRunStoppingBudgetOrScopeError(error)) {
           throw error;
         }
 
@@ -22778,12 +23100,39 @@ async function performSync(
       }
     }
 
-    for (const [externalIssueIndex, issueLink] of externalSyncWork.issueLinks.entries()) {
-      await throwIfSyncCancelled();
+    if (planningStoppedAtMappingIndex !== undefined) {
+      // Repositories after this one were not planned this run; the next run starts there.
+      recordCheckpoint(
+        mappingCheckpointUrls[planningStoppedAtMappingIndex],
+        'import',
+        undefined,
+        mappings[planningStoppedAtMappingIndex]?.id
+      );
+      throw new SyncBudgetExhaustedError(runBudget?.budgetMs ?? 0);
+    }
+
+    // The post-repository phases resume at the item after the checkpoint, like the repository phases.
+    const externalIssueLinksToSync = savedCheckpoint?.phase === 'external-pull-requests'
+      ? []
+      : itemsAfterCheckpoint(
+        externalSyncWork.issueLinks,
+        savedCheckpoint?.phase === 'external-issues' ? savedCheckpoint.lastItemKey : undefined,
+        (link) => link.paperclipIssueId
+      );
+    // A run resuming inside an external phase keeps the saved item key; only a fresh entry starts keyless.
+    if (savedCheckpoint?.phase !== 'external-issues' && savedCheckpoint?.phase !== 'external-pull-requests') {
+      recordCheckpoint(EXTERNAL_LINKS_CHECKPOINT_REPOSITORY, 'external-issues', undefined);
+    }
+    for (const [externalIssueIndex, issueLink] of externalIssueLinksToSync.entries()) {
+      await throwIfSyncStopped();
+      // An item is finished once it was synced, skipped or failed without stopping the run.
+      const markExternalIssueDone = (): void =>
+        recordCheckpoint(EXTERNAL_LINKS_CHECKPOINT_REPOSITORY, 'external-issues', { key: issueLink.paperclipIssueId });
 
       try {
         const companyId = normalizeCompanyId(issueLink.data.companyId);
         if (!companyId) {
+          markExternalIssueDone();
           continue;
         }
 
@@ -22829,6 +23178,7 @@ async function performSync(
         });
         const githubIssue = normalizeGitHubIssueRecord(response.data as GitHubApiIssueRecord);
         if ((response.data as GitHubApiIssueRecord).pull_request) {
+          markExternalIssueDone();
           continue;
         }
 
@@ -22882,7 +23232,7 @@ async function performSync(
           failureContext,
           recoverableFailures,
           async () => persistRunImportRegistry(),
-          throwIfSyncCancelled,
+          throwIfSyncStopped,
           async (params) => {
             const event = {
               companyId: params.companyId,
@@ -22899,6 +23249,9 @@ async function performSync(
           },
           async (progress) => {
             completedTrackedIssueCount += 1;
+            if (!progress.interrupted) {
+              markExternalIssueDone();
+            }
             currentProgress = {
               phase: 'syncing',
               totalRepositoryCount: Math.max(mappings.length, countExternalLinkRepositories(externalSyncWork)),
@@ -22909,18 +23262,19 @@ async function performSync(
                 ? { currentIssueNumber: progress.currentIssueNumber }
                 : {})
             };
-            await persistRunningProgress(externalIssueIndex === externalSyncWork.issueLinks.length - 1);
+            await persistRunningProgress(externalIssueIndex === externalIssueLinksToSync.length - 1);
           }
         );
         updatedStatusesCount += synchronizationResult.updatedStatusesCount;
         updatedLabelsCount += synchronizationResult.updatedLabelsCount;
         updatedDescriptionsCount += synchronizationResult.updatedDescriptionsCount;
       } catch (error) {
-        if (error instanceof SyncCancellationError || isGitHubRateLimitError(error)) {
+        if (error instanceof SyncCancellationError || isGitHubRateLimitError(error) || isRunStoppingBudgetOrScopeError(error)) {
           throw error;
         }
 
         recordRecoverableSyncFailure(ctx, recoverableFailures, error, failureContext);
+        markExternalIssueDone();
         continue;
       }
     }
@@ -22937,92 +23291,118 @@ async function performSync(
       externalPullRequestLinksByCompanyId.set(companyId, companyLinks);
     }
 
-    for (const [companyId, pullRequestLinks] of externalPullRequestLinksByCompanyId.entries()) {
-      await throwIfSyncCancelled();
-
-      try {
-        const firstRepositoryUrl = pullRequestLinks[0]?.data.repositoryUrl;
-        if (!firstRepositoryUrl) {
-          continue;
-        }
-
-        const repository = requireRepositoryReference(firstRepositoryUrl);
-        octokitLogContext.repositoryUrl = repository.url;
-        currentProgress = {
-          phase: 'syncing',
-          totalRepositoryCount: Math.max(mappings.length, countExternalLinkRepositories(externalSyncWork)),
-          currentRepositoryUrl: repository.url,
-          completedIssueCount: completedTrackedIssueCount,
-          totalIssueCount: totalTrackedIssueCount,
-          detailLabel: `Syncing ${pullRequestLinks.length} linked GitHub pull request${pullRequestLinks.length === 1 ? '' : 's'}.`
-        };
-        await persistRunningProgress(true);
-        const pullRequestStatusCache = new Map<string, GitHubPullRequestStatusSnapshot>();
-        const synchronizationResult = await synchronizePaperclipPullRequestIssueStatuses(
-          ctx,
-          octokit,
-          {
-            id: `external-link:${companyId}:${repository.url}`,
-            repositoryUrl: repository.url,
-            paperclipProjectName: '',
-            companyId
-          },
-          getCompanyAdvancedSettings(settings, companyId),
-          pullRequestLinks,
-          paperclipApiBaseUrl,
-          pullRequestStatusCache,
-          failureContext,
-          recoverableFailures,
-          remoteActionRegistry,
-          async () => {
-            const compacted = normalizeRemoteActionRegistry(remoteActionRegistry);
-            remoteActionRegistry.splice(0, remoteActionRegistry.length, ...compacted);
-            await ctx.state.set(REMOTE_ACTION_REGISTRY_SCOPE, remoteActionRegistry);
-          },
-          throwIfSyncCancelled,
-          async (progress) => {
-            completedTrackedIssueCount += 1;
-            const pullRequestRepository = requireRepositoryReference(progress.pullRequestLink.data.repositoryUrl);
-            currentProgress = {
-              phase: 'syncing',
-              totalRepositoryCount: Math.max(mappings.length, countExternalLinkRepositories(externalSyncWork)),
-              currentRepositoryUrl: pullRequestRepository.url,
-              completedIssueCount: completedTrackedIssueCount,
-              totalIssueCount: totalTrackedIssueCount,
-              detailLabel: `Synced pull request #${progress.pullRequestLink.data.githubPullRequestNumber} in ${pullRequestRepository.owner}/${pullRequestRepository.repo}.`
-            };
-            await persistRunningProgress(progress.completedIssueCount === progress.totalIssueCount);
-          }
-        );
-        updatedStatusesCount += synchronizationResult.updatedStatusesCount;
-      } catch (error) {
-        if (error instanceof SyncCancellationError || isGitHubRateLimitError(error)) {
-          throw error;
-        }
-
-        recordRecoverableSyncFailure(ctx, recoverableFailures, error, failureContext);
-        continue;
-      }
+    // One group per linked Paperclip issue, keyed by company, so a stop resumes after the last finished group.
+    const externalPullRequestGroups = [...externalPullRequestLinksByCompanyId.entries()].flatMap(
+      ([companyId, companyLinks]) =>
+        [...groupGitHubPullRequestLinksByPaperclipIssue(companyLinks).entries()].map(
+          ([paperclipIssueId, groupLinks]) => [`${companyId}:${paperclipIssueId}`, {
+            companyId,
+            firstRepositoryUrl: companyLinks[0]?.data.repositoryUrl,
+            companyLinkCount: companyLinks.length,
+            groupLinks
+          }] as const
+        )
+    );
+    const externalPullRequestStatusCaches = new Map<string, GitHubPullRequestStatusSnapshotCache>();
+    if (savedCheckpoint?.phase !== 'external-pull-requests') {
+      recordCheckpoint(EXTERNAL_LINKS_CHECKPOINT_REPOSITORY, 'external-pull-requests', undefined);
     }
+    await runGroupsAfterCheckpoint({
+      groups: externalPullRequestGroups.map(([key, group]) => [key, [group]] as const),
+      afterKey: savedCheckpoint?.phase === 'external-pull-requests' ? savedCheckpoint.lastItemKey : undefined,
+      assertNotStopped: throwIfSyncStopped,
+      onGroupDone: (key) => recordCheckpoint(EXTERNAL_LINKS_CHECKPOINT_REPOSITORY, 'external-pull-requests', { key }),
+      run: async (_key, [group]) => {
+        const { companyId, firstRepositoryUrl, companyLinkCount, groupLinks } = group;
+        try {
+          if (!firstRepositoryUrl) {
+            return;
+          }
 
-    if (recoverableFailures.length > 0) {
+          const repository = requireRepositoryReference(firstRepositoryUrl);
+          octokitLogContext.repositoryUrl = repository.url;
+          currentProgress = {
+            phase: 'syncing',
+            totalRepositoryCount: Math.max(mappings.length, countExternalLinkRepositories(externalSyncWork)),
+            currentRepositoryUrl: repository.url,
+            completedIssueCount: completedTrackedIssueCount,
+            totalIssueCount: totalTrackedIssueCount,
+            detailLabel: `Syncing ${companyLinkCount} linked GitHub pull request${companyLinkCount === 1 ? '' : 's'}.`
+          };
+          await persistRunningProgress(true);
+          const pullRequestStatusCache =
+            externalPullRequestStatusCaches.get(companyId) ?? new Map<string, GitHubPullRequestStatusSnapshot>();
+          externalPullRequestStatusCaches.set(companyId, pullRequestStatusCache);
+          const synchronizationResult = await synchronizePaperclipPullRequestIssueStatuses(
+            ctx,
+            octokit,
+            {
+              id: `external-link:${companyId}:${repository.url}`,
+              repositoryUrl: repository.url,
+              paperclipProjectName: '',
+              companyId
+            },
+            getCompanyAdvancedSettings(settings, companyId),
+            groupLinks,
+            paperclipApiBaseUrl,
+            pullRequestStatusCache,
+            failureContext,
+            recoverableFailures,
+            remoteActionRegistry,
+            persistRemoteActionRegistry,
+            throwIfSyncCancelled,
+            async (progress) => {
+              completedTrackedIssueCount += 1;
+              const pullRequestRepository = requireRepositoryReference(progress.pullRequestLink.data.repositoryUrl);
+              currentProgress = {
+                phase: 'syncing',
+                totalRepositoryCount: Math.max(mappings.length, countExternalLinkRepositories(externalSyncWork)),
+                currentRepositoryUrl: pullRequestRepository.url,
+                completedIssueCount: completedTrackedIssueCount,
+                totalIssueCount: totalTrackedIssueCount,
+                detailLabel: `Synced pull request #${progress.pullRequestLink.data.githubPullRequestNumber} in ${pullRequestRepository.owner}/${pullRequestRepository.repo}.`
+              };
+              await persistRunningProgress(progress.completedIssueCount === progress.totalIssueCount);
+            }
+          );
+          updatedStatusesCount += synchronizationResult.updatedStatusesCount;
+        } catch (error) {
+          if (error instanceof SyncCancellationError || isGitHubRateLimitError(error) || isRunStoppingBudgetOrScopeError(error)) {
+            throw error;
+          }
+
+          recordRecoverableSyncFailure(ctx, recoverableFailures, error, failureContext);
+        }
+      }
+    });
+
+    // Every repository was traversed, so nothing is left to resume.
+    pendingCheckpoint = undefined;
+    checkpointDirty = checkpointEnabled;
+    await saveCheckpoint();
+
+    if (recoverableFailures.length > 0 || carriedFailureCount > 0) {
+      // The cycle's failures count, including the ones of earlier runs that stopped at their time budget.
       const primaryFailure = recoverableFailures[0];
-      const errorDetails = buildSyncErrorDetails(primaryFailure.error, primaryFailure.context);
+      const carriedNote = carriedFailureCount > 0 && primaryFailure
+        ? ` ${carriedFailureCount} more failed in earlier runs of this catch-up cycle.`
+        : '';
       const next = {
         ...currentSettings,
         syncState: createErrorSyncState({
-          message: buildRecoverableSyncFailureMessage(
-            primaryFailure.error,
-            primaryFailure.context,
-            recoverableFailures.length
-          ),
+          message: primaryFailure
+            ? buildRecoverableSyncFailureMessage(primaryFailure.error, primaryFailure.context, recoverableFailures.length)
+              + carriedNote
+            : buildCarriedFailureMessage(carriedFailureCount),
           trigger,
           syncedIssuesCount,
           createdIssuesCount,
           skippedIssuesCount,
-          erroredIssuesCount: recoverableFailures.length,
+          erroredIssuesCount: carriedFailureCount + recoverableFailures.length,
           progress: currentProgress,
-          errorDetails,
+          ...(primaryFailure
+            ? { errorDetails: buildSyncErrorDetails(primaryFailure.error, primaryFailure.context) }
+            : {}),
           recentFailures: buildRecentSyncFailureLogEntries(recoverableFailures)
         })
       };
@@ -23068,11 +23448,53 @@ async function performSync(
       return next;
     }
 
-    const errorDetails = buildSyncErrorDetails(error, failureContext);
+    // A lost scope wins over a budget stop wrapped in the same error: both stop, but only one can still save.
+    const budgetStop = isInvocationScopeError(error) ? undefined : findSyncBudgetExhaustedError(error);
+    if (budgetStop) {
+      // The run used its time budget. It saves where it stopped (registry first, then checkpoint, with
+      // the cycle's failure count) and continues next run.
+      await saveCheckpointBestEffort();
+      const failedIssueCount = cycleFailureCount();
+      const stoppedAt = pendingCheckpoint;
+      const next = {
+        ...currentSettings,
+        syncState: createPartialSyncState({
+          message: buildPartialSyncMessage({
+            repositoryUrl: stoppedAt?.repositoryUrl ?? 'the configured repositories',
+            phase: stoppedAt?.phase ?? 'import',
+            completedIssueCount: completedTrackedIssueCount,
+            totalIssueCount: totalTrackedIssueCount,
+            budgetMs: budgetStop.budgetMs,
+            failedIssueCount
+          }),
+          trigger,
+          syncedIssuesCount,
+          createdIssuesCount,
+          skippedIssuesCount,
+          erroredIssuesCount: failedIssueCount,
+          progress: currentProgress,
+          recentFailures: buildRecentSyncFailureLogEntries(recoverableFailures)
+        })
+      };
+      await saveSettingsSyncState(ctx, currentSettings, next.syncState, targetCompanyId);
+      return materializeScopedSettings(
+        upsertScopedSyncState(normalizeSettings(currentSettings), next.syncState, targetCompanyId),
+        config,
+        targetCompanyId
+      );
+    }
+
+    // The host ended this run's invocation scope: report one clear error and keep the checkpoint.
+    const scopeLostError = isInvocationScopeError(error) ? toInvocationScopeLostError(error) : null;
+    if (scopeLostError) {
+      await saveCheckpointBestEffort();
+    }
+    const reportedError: unknown = scopeLostError ?? error;
+    const errorDetails = buildSyncErrorDetails(reportedError, failureContext);
     const next = {
       ...currentSettings,
       syncState: createErrorSyncState({
-        message: buildSyncFailureMessage(error, failureContext),
+        message: scopeLostError ? scopeLostError.message : buildSyncFailureMessage(reportedError, failureContext),
         trigger,
         syncedIssuesCount,
         createdIssuesCount,
@@ -23082,7 +23504,7 @@ async function performSync(
         errorDetails,
         recentFailures: appendRecentSyncFailureLogEntry(
           buildRecentSyncFailureLogEntries(recoverableFailures),
-          buildSyncFailureLogEntry(error, failureContext)
+          buildSyncFailureLogEntry(reportedError, failureContext)
         )
       })
     };
@@ -23125,6 +23547,7 @@ async function startSync(
     awaitCompletion?: boolean;
     paperclipApiBaseUrl?: string;
     target?: ResolvedSyncTarget;
+    budget?: SyncRunBudget;
   } = {}
 ): Promise<GitHubSyncSettings> {
   while (pendingSyncStart && !activeSyncPromise) {
@@ -23194,8 +23617,11 @@ async function startClaimedSync(
     awaitCompletion?: boolean;
     paperclipApiBaseUrl?: string;
     target?: ResolvedSyncTarget;
+    budget?: SyncRunBudget;
   }
 ): Promise<GitHubSyncSettings> {
+  // The time budget covers the whole job, setup included: a job passes its own, anything else starts here.
+  const budget = options.budget ?? new SyncRunBudget();
   await reconcileOrphanedRunningSyncState(ctx, options.target?.companyId);
 
   const targetCompanyId = normalizeCompanyId(options.target?.companyId);
@@ -23308,12 +23734,19 @@ async function startClaimedSync(
       return await performSync(ctx, trigger, {
         resolvedToken: token,
         target: options.target,
-        externalSyncWork
+        externalSyncWork,
+        budget
       });
     } catch (error) {
       return await createUnexpectedSyncErrorResult(ctx, trigger, error, targetCompanyId);
     } finally {
-      await setSyncCancellationRequest(ctx, null);
+      try {
+        await setSyncCancellationRequest(ctx, null);
+      } catch (error) {
+        // After a lost invocation scope this write fails like every other one. The in-memory run
+        // state below must still be released, or every later sync of this worker would see a live run.
+        ctx.logger.warn('GitHub Sync could not clear its cancellation request.', { error: getErrorMessage(error) });
+      }
       activePaperclipApiAuthTokensByCompanyId = null;
       activeRunningSyncState = null;
       activeRunningSyncCompanyId = undefined;
@@ -25772,6 +26205,8 @@ const plugin = definePlugin({
     registerGitHubAgentTools(ctx);
 
     ctx.jobs.register('sync.github-issues', async (job) => {
+      // One clock for the whole host job (the host's 5 minute deadline covers every company the job syncs).
+      const jobBudget = new SyncRunBudget();
       const settings = normalizeSettings(await ctx.state.get(SETTINGS_SCOPE));
       const trigger = job.trigger === 'retry' ? 'retry' : 'schedule';
       const jobCompanyId = getJobCompanyId(job);
@@ -25792,7 +26227,7 @@ const plugin = definePlugin({
           return;
         }
 
-        await startSync(ctx, trigger, { awaitCompletion: true });
+        await startSync(ctx, trigger, { awaitCompletion: true, budget: jobBudget });
         return;
       }
 
@@ -25800,6 +26235,7 @@ const plugin = definePlugin({
         return;
       }
 
+      let syncedATarget = false;
       for (const target of scheduledTargets) {
         const scopedSettings = await reconcileOrphanedRunningSyncState(ctx, target?.companyId);
         if (
@@ -25811,8 +26247,21 @@ const plugin = definePlugin({
           continue;
         }
 
+        if (syncedATarget && jobBudget.remainingMs() < SYNC_LATER_COMPANY_MIN_RESERVE_MS) {
+          // Too little of the job's time is left to start another company. The remaining companies are
+          // still due; the next job starts them (the target order is fixed, so after this one's catch-up).
+          ctx.logger.info('GitHub Sync deferred the remaining companies of this job: not enough of its time budget is left.', {
+            remainingMs: Math.max(0, jobBudget.remainingMs()),
+            minimumReserveMs: SYNC_LATER_COMPANY_MIN_RESERVE_MS,
+            deferredCompanyId: target?.companyId
+          });
+          break;
+        }
+
+        syncedATarget = true;
         await startSync(ctx, trigger, {
           awaitCompletion: true,
+          budget: jobBudget,
           ...(target ? { target } : {})
         });
       }

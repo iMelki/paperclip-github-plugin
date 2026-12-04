@@ -16,6 +16,7 @@ import { GITHUB_SYNC_PLUGIN_ID } from '../kpi-contract.ts';
 import { GitHubProjectBoardConnection } from './project-board-connection.tsx';
 import { parseRepositoryReference, type ParsedRepositoryReference } from '../github-repo.ts';
 import { resolvePaperclipAuthControlsPolicy } from '../paperclip-health.ts';
+import { syncNeedsAttention } from '../sync-run-budget.ts';
 import { normalizeCompanyAssigneeOptionsResponse, type GitHubSyncAssigneeOption } from './assignees.ts';
 import { buildPaperclipUrl, fetchJson, fetchPaperclipHealth, resolveCliAuthPollUrl } from './http.ts';
 import {
@@ -206,7 +207,7 @@ interface RepositoryMapping {
 }
 
 interface SyncRunState {
-  status: 'idle' | 'running' | 'success' | 'error' | 'cancelled';
+  status: 'idle' | 'running' | 'success' | 'error' | 'cancelled' | 'partial';
   message?: string;
   checkedAt?: string;
   syncedIssuesCount?: number;
@@ -1098,7 +1099,11 @@ function getSyncToastTitle(syncState: SyncRunState): string {
     return isSyncCancellationRequested(syncState) ? 'GitHub sync is stopping' : 'GitHub sync is running';
   }
 
-  return syncState.status === 'error' ? 'GitHub sync needs attention' : 'GitHub sync finished';
+  if (syncState.status === 'partial' && !syncNeedsAttention(syncState)) {
+    return 'GitHub sync is catching up';
+  }
+
+  return syncNeedsAttention(syncState) ? 'GitHub sync needs attention' : 'GitHub sync finished';
 }
 
 function getSyncToastBody(syncState: SyncRunState): string {
@@ -1120,11 +1125,15 @@ function getSyncToastTone(syncState: SyncRunState): 'info' | 'error' | 'success'
     return 'info';
   }
 
-  if (syncState.status === 'running' || syncState.status === 'cancelled') {
+  if (syncNeedsAttention(syncState)) {
+    return 'error';
+  }
+
+  if (syncState.status === 'running' || syncState.status === 'cancelled' || syncState.status === 'partial') {
     return 'info';
   }
 
-  return syncState.status === 'error' ? 'error' : 'success';
+  return 'success';
 }
 
 function useSyncCompletionToast(
@@ -7213,7 +7222,7 @@ function getSyncStatus(syncState: SyncRunState, runningSync: boolean, syncUnlock
     return { label: 'Paused', tone: 'warning' };
   }
 
-  if (syncState.status === 'error') {
+  if (syncNeedsAttention(syncState)) {
     return { label: 'Needs attention', tone: 'danger' };
   }
 
@@ -7223,6 +7232,10 @@ function getSyncStatus(syncState: SyncRunState, runningSync: boolean, syncUnlock
 
   if (syncState.status === 'cancelled') {
     return { label: 'Cancelled', tone: 'neutral' };
+  }
+
+  if (syncState.status === 'partial') {
+    return { label: 'Catching up', tone: 'info' };
   }
 
   return { label: 'Ready', tone: 'info' };
@@ -7777,12 +7790,21 @@ function getDashboardSummary(params: {
     };
   }
 
-  if (params.syncState.status === 'error') {
+  if (syncNeedsAttention(params.syncState)) {
     return {
       label: 'Needs attention',
       tone: 'danger',
       title: 'Last sync needs attention',
       body: params.syncState.message ?? 'Open settings to review the latest GitHub sync issue.'
+    };
+  }
+
+  if (params.syncState.status === 'partial') {
+    return {
+      label: 'Catching up',
+      tone: 'info',
+      title: 'Sync is catching up',
+      body: params.syncState.message ?? 'The last GitHub sync stopped at its time budget and continues on the next run.'
     };
   }
 
@@ -14563,6 +14585,7 @@ function useGitHubSyncButtonController(props: {
     syncStateOverride
       ? state.syncState.status === 'cancelled'
         || state.syncState.status === 'success'
+        || state.syncState.status === 'partial'
         || state.syncState.status === 'error'
         || (
           state.syncState.status === 'running'
@@ -14631,6 +14654,7 @@ function useGitHubSyncButtonController(props: {
     if (
       state.syncState.status === 'cancelled'
       || state.syncState.status === 'success'
+      || state.syncState.status === 'partial'
       || state.syncState.status === 'error'
       || (
         state.syncState.status === 'running'
