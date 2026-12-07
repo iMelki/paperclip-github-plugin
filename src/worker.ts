@@ -22310,10 +22310,12 @@ async function performSync(
   let pendingCheckpoint: SyncCheckpoint | undefined = savedCheckpoint;
   let checkpointDirty = false;
 
+  // `mappingId` names the mapping of a repository phase: one repository can be mapped more than once.
   function recordCheckpoint(
     repositoryUrl: string,
     phase: SyncCheckpoint['phase'],
-    last?: { id?: number; number?: number; key?: string }
+    last?: { id?: number; number?: number; key?: string },
+    mappingId?: string
   ): void {
     if (!checkpointEnabled) {
       return;
@@ -22321,6 +22323,7 @@ async function performSync(
 
     pendingCheckpoint = {
       repositoryUrl,
+      ...(mappingId ? { mappingId } : {}),
       phase,
       ...(last?.id !== undefined ? { lastIssueId: last.id } : {}),
       ...(last?.number !== undefined ? { lastIssueNumber: last.number } : {}),
@@ -22545,7 +22548,11 @@ async function performSync(
   });
   // A mapping whose URL does not parse is still a position in the list: its raw text names it.
   const mappingCheckpointUrls = mappings.map((mapping, index) => mappingRepositoryUrls[index] ?? mapping.repositoryUrl);
-  const resumePosition = resolveResumePosition(savedCheckpoint, mappingCheckpointUrls);
+  const resumePosition = resolveResumePosition(
+    savedCheckpoint,
+    mappingCheckpointUrls,
+    mappings.map((mapping) => mapping.id)
+  );
   // Repositories before the resume point were finished by an earlier run: they are not listed again.
   const firstPlannedMappingIndex =
     resumePosition.kind === 'repository' ? resumePosition.index : resumePosition.kind === 'external' ? mappings.length : 0;
@@ -22721,17 +22728,18 @@ async function performSync(
     }
     await persistRunningProgress(true);
 
-    // Resume: continue inside the repository the previous budget-limited run stopped in.
-    const resumeRepositoryUrl = resumePosition.kind === 'repository' ? savedCheckpoint?.repositoryUrl : undefined;
-    // Only the first plan for that repository resumes; a repository mapped twice starts its later plan afresh.
-    let resumePlanTaken = false;
+    // Resume: continue inside the mapping the previous budget-limited run stopped in. The plan is picked
+    // by its position in the mapping list, not by URL: a repository mapped twice has two plans, and a
+    // cursor saved in the second must not be applied to the first.
+    const resumeRepositoryIndex =
+      resumePosition.kind === 'repository' && resumePosition.resumeItems ? resumePosition.index + 1 : undefined;
 
     for (const plan of repositoryPlans) {
-      const isResumePlan: boolean = !resumePlanTaken && plan.repository.url === resumeRepositoryUrl;
-      resumePlanTaken = resumePlanTaken || isResumePlan;
+      const isResumePlan: boolean =
+        plan.repositoryIndex === resumeRepositoryIndex && plan.repository.url === savedCheckpoint?.repositoryUrl;
       if (!isResumePlan) {
-        // A budget stop before this repository's first item resumes here.
-        recordCheckpoint(plan.repository.url, 'import');
+        // A budget stop before this mapping's first item resumes here.
+        recordCheckpoint(plan.repository.url, 'import', undefined, plan.mapping.id);
       }
       await throwIfSyncStopped();
 
@@ -22887,7 +22895,7 @@ async function performSync(
             skippedIssuesCount += skippedIssueIds.size - skippedIssueCountBefore;
             markTrackedIssueProcessed(mapping, issue.id);
             if (issueFinished) {
-              recordCheckpoint(repository.url, 'import', { id: issue.id, number: issue.number });
+              recordCheckpoint(repository.url, 'import', { id: issue.id, number: issue.number }, mapping.id);
             }
             currentProgress = {
               phase: 'importing',
@@ -22978,7 +22986,7 @@ async function performSync(
               )
               : importedIssuesForSynchronization;
         if (resumedPhase !== 'sync' && resumedPhase !== 'pr-links') {
-          recordCheckpoint(repository.url, 'sync');
+          recordCheckpoint(repository.url, 'sync', undefined, mapping.id);
         }
 
         const synchronizationResult = await synchronizePaperclipIssueStatuses(
@@ -23020,7 +23028,7 @@ async function performSync(
               recordCheckpoint(repository.url, 'sync', {
                 id: progress.githubIssueId,
                 number: progress.currentIssueNumber
-              });
+              }, mapping.id);
             }
             currentProgress = {
               phase: 'syncing',
@@ -23041,13 +23049,13 @@ async function performSync(
         updatedDescriptionsCount += synchronizationResult.updatedDescriptionsCount;
 
         if (resumedPhase !== 'pr-links') {
-          recordCheckpoint(repository.url, 'pr-links');
+          recordCheckpoint(repository.url, 'pr-links', undefined, mapping.id);
         }
         await runGroupsAfterCheckpoint({
           groups: [...groupGitHubPullRequestLinksByPaperclipIssue(pullRequestLinks).entries()],
           afterKey: resumedPhase === 'pr-links' ? savedCheckpoint?.lastItemKey : undefined,
           assertNotStopped: throwIfSyncStopped,
-          onGroupDone: (key) => recordCheckpoint(repository.url, 'pr-links', { key }),
+          onGroupDone: (key) => recordCheckpoint(repository.url, 'pr-links', { key }, mapping.id),
           run: async (_key, groupLinks) => {
             const pullRequestSynchronizationResult = await synchronizePaperclipPullRequestIssueStatuses(
               ctx,
@@ -23094,7 +23102,12 @@ async function performSync(
 
     if (planningStoppedAtMappingIndex !== undefined) {
       // Repositories after this one were not planned this run; the next run starts there.
-      recordCheckpoint(mappingCheckpointUrls[planningStoppedAtMappingIndex], 'import');
+      recordCheckpoint(
+        mappingCheckpointUrls[planningStoppedAtMappingIndex],
+        'import',
+        undefined,
+        mappings[planningStoppedAtMappingIndex]?.id
+      );
       throw new SyncBudgetExhaustedError(runBudget?.budgetMs ?? 0);
     }
 

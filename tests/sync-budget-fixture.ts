@@ -136,7 +136,7 @@ export async function runScheduledJob(harness: Harness, scheduledAt?: string, co
 }
 
 export type CheckpointView = {
-  repositoryUrl: string; phase: string; lastIssueNumber?: number; lastItemKey?: string; failureCount?: number;
+  repositoryUrl: string; mappingId?: string; phase: string; lastIssueNumber?: number; lastItemKey?: string; failureCount?: number;
 };
 
 /** The checkpoints in plugin state, by the company whose key they sit under. */

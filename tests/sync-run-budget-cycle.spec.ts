@@ -197,9 +197,43 @@ test('two companies keep separate checkpoints: one company finishing or stopping
 
 test('resume helpers: position, groups after a checkpoint, and the first-item guard of the budget', async () => {
   const checkpoint = { repositoryUrl: 'https://github.com/o/b', phase: 'sync' as const, savedAt: '' };
-  assert.deepEqual(resolveResumePosition(checkpoint, ['https://github.com/o/a', 'https://github.com/o/b']), { kind: 'repository', index: 1 });
+  assert.deepEqual(
+    resolveResumePosition(checkpoint, ['https://github.com/o/a', 'https://github.com/o/b']),
+    { kind: 'repository', index: 1, resumeItems: true }
+  );
   assert.deepEqual(resolveResumePosition(checkpoint, ['https://github.com/o/a']), { kind: 'none' });
   assert.deepEqual(resolveResumePosition({ ...checkpoint, phase: 'external-issues' }, []), { kind: 'external' });
+
+  // One repository mapped twice: the checkpoint's mapping, not the first URL match, is resumed.
+  const dup = 'https://github.com/o/dup';
+  const urls = ['https://github.com/o/a', dup, dup];
+  const ids = ['a', 'dup-1', 'dup-2'];
+  const inSecond = { repositoryUrl: dup, mappingId: 'dup-2', phase: 'import' as const, lastIssueId: 7, savedAt: '' };
+  assert.deepEqual(resolveResumePosition(inSecond, urls, ids), { kind: 'repository', index: 2, resumeItems: true });
+  assert.deepEqual(
+    resolveResumePosition({ ...inSecond, mappingId: 'dup-1' }, urls, ids),
+    { kind: 'repository', index: 1, resumeItems: true }
+  );
+  // The named mapping is gone, or now names another repository: start that repository's first mapping afresh.
+  assert.deepEqual(
+    resolveResumePosition({ ...inSecond, mappingId: 'removed' }, urls, ids),
+    { kind: 'repository', index: 1, resumeItems: false }
+  );
+  assert.deepEqual(
+    resolveResumePosition(inSecond, urls, ['a', 'dup-1', 'other']),
+    { kind: 'repository', index: 1, resumeItems: false }
+  );
+  assert.deepEqual(
+    resolveResumePosition(inSecond, ['https://github.com/o/a', dup, 'https://github.com/o/moved'], ids),
+    { kind: 'repository', index: 1, resumeItems: false }
+  );
+  // A checkpoint of an older version has no mapping: its cursor is applied only when the repository is mapped once.
+  const { mappingId: _unused, ...legacy } = inSecond;
+  assert.deepEqual(resolveResumePosition(legacy, urls, ids), { kind: 'repository', index: 1, resumeItems: false });
+  assert.deepEqual(
+    resolveResumePosition(legacy, ['https://github.com/o/a', dup], ['a', 'dup-1']),
+    { kind: 'repository', index: 1, resumeItems: true }
+  );
 
   const seen: string[] = [];
   await runGroupsAfterCheckpoint({

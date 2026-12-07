@@ -7,7 +7,7 @@ import {
 import {
   CHECKPOINT_KEY_PREFIX, REGISTRY_SCOPE, SCOPE_ERROR, createHarness, githubFixture, importedPaperclipTitles,
   installClock, issueTitle, loseScopeForState, readCheckpoints, readSyncState, runScheduledJob,
-  assertCallStartedInsideDeadline, type CompanyFixture, type FixtureHooks, type RepoFixture, type SyncStateView
+  assertCallStartedInsideDeadline, type CheckpointView, type CompanyFixture, type FixtureHooks, type RepoFixture, type SyncStateView
 } from './sync-budget-fixture.ts';
 
 // Behavior contract for the per-job time budget, the resume checkpoint, and the scope-expiry stop.
@@ -513,6 +513,86 @@ test('a repository mapped to two projects resumes only its first mapping; the se
         `${projectId} imported every issue once`
       );
     }
+  });
+});
+
+test('a pause inside the second mapping of a repository resumes that mapping after its last issue, without revisiting the first or restarting the second', async () => {
+  const repo = { slug: 'dup', issueCount: 6 };
+  await withFixture([repo], undefined, async (clock) => {
+    const harness = await createHarness([{ companyId: COMPANY, projectId: 'project-dup-1', repo }]);
+    await harness.performAction('settings.saveRegistration', {
+      companyId: COMPANY,
+      mappings: ['dup-1', 'dup-2'].map((id) => ({
+        id, companyId: COMPANY, paperclipProjectId: `project-${id}`, paperclipProjectName: id, repositoryUrl: 'fixture/dup',
+      })),
+      advancedSettings: { defaultStatus: 'backlog', ignoredIssueAuthorUsernames: [] },
+    });
+    chargeCreates(harness, clock);
+    let run = 0;
+    const createsByRun: Array<Array<{ projectId: string; number: number }>> = [];
+    const originalCreate = harness.ctx.issues.create.bind(harness.ctx.issues);
+    harness.ctx.issues.create = async (input) => {
+      const { projectId, title } = input as { projectId?: string; title?: string };
+      (createsByRun[run] ??= []).push({ projectId: String(projectId), number: Number(String(title).split(' ').pop()) });
+      return originalCreate(input);
+    };
+    const writesByRun: CheckpointView[][] = [];
+    const originalSet = harness.ctx.state.set.bind(harness.ctx.state);
+    harness.ctx.state.set = (async (scope, value) => {
+      if (String((scope as { stateKey?: unknown }).stateKey ?? '').startsWith(CHECKPOINT_KEY_PREFIX)) {
+        (writesByRun[run] ??= []).push(JSON.parse(JSON.stringify(value)) as CheckpointView);
+      }
+      return originalSet(scope, value);
+    }) as typeof harness.ctx.state.set;
+
+    const states: SyncStateView[] = [];
+    const savedAfterRun: Array<CheckpointView | undefined> = [];
+    for (; run < 8 && states[states.length - 1]?.status !== 'success'; run += 1) {
+      states.push(await runScheduledJob(harness));
+      savedAfterRun.push(readCheckpoints(harness, [COMPANY])[COMPANY]);
+      clock.now += 60_000;
+    }
+    assert.equal(states[states.length - 1].status, 'success', JSON.stringify(states));
+
+    // Some run paused while importing the second mapping, part way through it.
+    const pausedRun = savedAfterRun.findIndex((saved) => saved?.mappingId === 'dup-2' && saved.phase === 'import');
+    assert.ok(pausedRun >= 0, `no run paused inside the second mapping: ${JSON.stringify(savedAfterRun)}`);
+    const paused = savedAfterRun[pausedRun]!;
+    const pausedAt = paused.lastIssueNumber ?? 0;
+    assert.ok(pausedAt >= 1 && pausedAt < repo.issueCount, `paused part way: ${JSON.stringify(paused)}`);
+    assert.equal(states[pausedRun].status, 'partial');
+
+    // The next run continues in the second mapping after that issue: it never goes back to the first
+    // mapping and never restarts the second one at its first issue.
+    const resumeRun = pausedRun + 1;
+    const resumeWrites = writesByRun[resumeRun] ?? [];
+    assert.ok(resumeWrites.length > 0, 'the resumed run saved its progress');
+    assert.ok(
+      resumeWrites.every((write) => write.mappingId !== 'dup-1'),
+      `the resumed run revisited the first mapping: ${JSON.stringify(resumeWrites)}`
+    );
+    assert.ok(
+      resumeWrites.every((write) => write.phase !== 'import' || (write.lastIssueNumber ?? 0) > pausedAt),
+      `the resumed run restarted or rewound the import: ${JSON.stringify(resumeWrites)}`
+    );
+    const resumeCreates = createsByRun[resumeRun] ?? [];
+    assert.ok(resumeCreates.length > 0, 'the resumed run imported the rest of the second mapping');
+    assert.ok(
+      resumeCreates.every((create) => create.projectId === 'project-dup-2' && create.number > pausedAt),
+      `the resumed run created ${JSON.stringify(resumeCreates)}`
+    );
+
+    // Across the whole cycle each mapping imported every issue exactly once: nothing skipped, nothing twice.
+    const all = createsByRun.flat();
+    for (const projectId of ['project-dup-1', 'project-dup-2']) {
+      assert.deepEqual(
+        all.filter((create) => create.projectId === projectId).map((create) => create.number).sort((a, b) => a - b),
+        [1, 2, 3, 4, 5, 6],
+        `${projectId} imported every issue once`
+      );
+    }
+    assert.equal((await importedPaperclipTitles(harness, COMPANY)).length, 2 * repo.issueCount);
+    assert.equal(readCheckpoints(harness, [COMPANY])[COMPANY], undefined, 'the finished cycle cleared the checkpoint');
   });
 });
 
