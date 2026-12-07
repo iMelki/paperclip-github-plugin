@@ -1,4 +1,5 @@
 import { strict as assert } from 'node:assert';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { mock } from 'node:test';
 import { createTestHarness } from '@paperclipai/plugin-sdk/testing';
 import manifest from '../src/manifest.ts';
@@ -12,6 +13,7 @@ export type SyncStateView = {
   status: string;
   message?: string;
   createdIssuesCount?: number;
+  skippedIssuesCount?: number;
   erroredIssuesCount?: number;
 };
 
@@ -32,6 +34,8 @@ export interface FixtureHooks {
   onStatusSnapshot?: () => void;
   onPullFetch?: (slug: string, number: number) => void;
   onIssueGet?: (slug: string, number: number) => void;
+  /** The state GitHub reports for an issue (default open), in the listing and the status snapshot. */
+  issueState?: (slug: string, number: number) => 'open' | 'closed';
 }
 
 export async function createHarness(companies: CompanyFixture[]) {
@@ -66,9 +70,10 @@ export function githubFixture(repos: RepoFixture[], hooks: FixtureHooks = {}): t
       const { query, variables } = JSON.parse(String(init?.body));
       if (String(query).includes('query GitHubIssueStatusSnapshot')) {
         hooks.onStatusSnapshot?.();
+        const closed = hooks.issueState?.(String(variables.repo), Number(variables.issueNumber)) === 'closed';
         return Response.json({ data: { repository: { issue: {
-          number: variables.issueNumber, state: 'OPEN', stateReason: null, comments: { totalCount: 0 },
-          closedByPullRequestsReferences: empty,
+          number: variables.issueNumber, state: closed ? 'CLOSED' : 'OPEN', stateReason: closed ? 'COMPLETED' : null,
+          comments: { totalCount: 0 }, closedByPullRequestsReferences: empty,
         } } } });
       }
       if (String(query).includes('query GitHubRepositoryOpenIssueLinkedPullRequests')) {
@@ -79,7 +84,13 @@ export function githubFixture(repos: RepoFixture[], hooks: FixtureHooks = {}): t
     const listing = url.pathname.match(/^\/repos\/fixture\/([^/]+)\/issues$/);
     if (listing && issuesBySlug.has(listing[1])) {
       hooks.onIssueList?.(listing[1]);
-      return new Response(JSON.stringify(issuesBySlug.get(listing[1])), { headers: { 'content-type': 'application/json' } });
+      const { issueState } = hooks;
+      const issues = issueState
+        ? issuesBySlug.get(listing[1])!
+          .map((issue) => ({ ...issue, state: issueState(listing[1], issue.number) }))
+          .filter((issue) => url.searchParams.get('state') === 'all' || issue.state === 'open')
+        : issuesBySlug.get(listing[1]);
+      return new Response(JSON.stringify(issues), { headers: { 'content-type': 'application/json' } });
     }
     const single = url.pathname.match(/^\/repos\/fixture\/([^/]+)\/issues\/(\d+)$/);
     if (single) {
@@ -155,6 +166,141 @@ export function loseScopeForState(harness: Harness): () => void {
     harness.ctx.state.set = originalSet;
     harness.ctx.state.delete = originalDelete;
   };
+}
+
+/** The error a host returns for a call whose invocation scope is gone (expired, dropped, or from another invocation). */
+export function scopeErrorFor(method: string): Error {
+  return new Error(SCOPE_ERROR.replace('issues.get', method));
+}
+
+export interface HostCall {
+  method: string;
+  args: unknown[];
+  at: number;
+  /** The invocation whose scope the call carried (its async context). */
+  scopeId: number;
+  /** The most recently delivered invocation still active when the call was made. */
+  latestActiveId: number | undefined;
+}
+export interface HostInvocation {
+  id: number;
+  startedAt: number;
+  deadline: number;
+  calls: HostCall[];
+  /** Calls the host refused because the scope had expired, was dropped, or belonged to another invocation. */
+  refused: Array<HostCall & { reason: 'deadline' | 'dropped' | 'stale' }>;
+  dropped: boolean;
+  ended: boolean;
+}
+export interface HostRunOptions { scheduledAt?: string; trigger?: 'schedule' | 'retry' }
+export interface HostRunResult { invocation: HostInvocation; error?: unknown }
+export interface HostScopeModel {
+  invocations: HostInvocation[];
+  /** Delivers one scheduled job in a fresh invocation scope; a rejected run is returned, not thrown. */
+  runScheduled(options?: HostRunOptions): Promise<HostRunResult>;
+  /** Like `runScheduled`, without waiting: the host may give up on the run with `abandon`. */
+  startScheduled(options?: HostRunOptions): { invocation: HostInvocation; settled: Promise<HostRunResult> };
+  /** The host gives up on an invocation (deadline or kill): its scope ends at once, whatever the worker still does. */
+  abandon(invocation: HostInvocation): void;
+  /** The host drops an invocation's scope (default: every active one): every later call of it fails. */
+  dropScope(invocation?: HostInvocation): void;
+  /** Called before a scoped call reaches the store (after the scope check); may throw to fail the call. */
+  beforeCall?: (call: HostCall, invocation: HostInvocation) => unknown;
+  /** Called after a scoped call returned from the store. */
+  afterCall?: (call: HostCall, invocation: HostInvocation, result: unknown) => unknown;
+}
+
+const UNSCOPED_CONTEXT_KEYS = new Set([
+  'logger', 'tracer', 'metrics', 'telemetry', 'manifest',
+  // Registration surfaces, used at setup only.
+  'jobs', 'data', 'actions', 'tools', 'launchers',
+]);
+
+/**
+ * Models the host's invocation scopes. Each delivered job gets a fresh scope that ends 5 minutes (fake clock)
+ * after the delivery. Like the SDK, which stamps each host call with the invocation of its async context,
+ * a call carries the scope of the async context it was made in. The host refuses a call, with the
+ * scope error, when that scope is past its deadline, was dropped, or its invocation is no longer active
+ * (a stale scope of an earlier invocation). Calls made outside any invocation (test setup and assertions)
+ * pass through. `costMs` charges fake time per admitted call, keyed by method (`issues.create`, `state.set`).
+ */
+export function installHostScopeModel(
+  harness: Harness,
+  clock: { now: number },
+  costMs: Record<string, number> = {}
+): HostScopeModel {
+  const storage = new AsyncLocalStorage<{ scopeId: number }>();
+  const active = new Set<HostInvocation>();
+  const end = (invocation: HostInvocation) => {
+    invocation.ended = true;
+    active.delete(invocation);
+  };
+  const model: HostScopeModel = {
+    invocations: [],
+    startScheduled(options: HostRunOptions = {}) {
+      const invocation: HostInvocation = {
+        id: model.invocations.length + 1, startedAt: clock.now, deadline: clock.now + HOST_JOB_DEADLINE_MS,
+        calls: [], refused: [], dropped: false, ended: false,
+      };
+      model.invocations.push(invocation);
+      active.add(invocation);
+      const settled = storage.run({ scopeId: invocation.id }, () => harness.runJob('sync.github-issues', {
+        trigger: options.trigger ?? 'schedule', ...(options.scheduledAt ? { scheduledAt: options.scheduledAt } : {}),
+      })).then(
+        () => ({ invocation }),
+        (error: unknown) => ({ invocation, error })
+      ).finally(() => end(invocation));
+      return { invocation, settled };
+    },
+    runScheduled(options?: HostRunOptions) {
+      return model.startScheduled(options).settled;
+    },
+    abandon(invocation: HostInvocation) {
+      invocation.dropped = true;
+      end(invocation);
+    },
+    dropScope(invocation?: HostInvocation) {
+      for (const target of invocation ? [invocation] : [...active]) target.dropped = true;
+    },
+  };
+
+  const wrap = (target: Record<string, unknown>, prefix: string, depth: number) => {
+    for (const key of Object.keys(target)) {
+      const value = target[key];
+      const method = `${prefix}.${key}`;
+      if (typeof value === 'function') {
+        const original = (value as (...args: unknown[]) => unknown).bind(target);
+        const scoped = async (store: { scopeId: number }, args: unknown[]) => {
+          const owner = model.invocations[store.scopeId - 1];
+          const call: HostCall = { method, args, at: clock.now, scopeId: store.scopeId, latestActiveId: [...active].pop()?.id };
+          const reason = !active.has(owner) ? 'stale' : owner.dropped ? 'dropped' : clock.now >= owner.deadline ? 'deadline' : undefined;
+          if (reason) {
+            owner.refused.push({ ...call, reason });
+            throw scopeErrorFor(method);
+          }
+          owner.calls.push(call);
+          clock.now += costMs[method] ?? 0;
+          await model.beforeCall?.(call, owner);
+          const result = await original(...args);
+          await model.afterCall?.(call, owner, result);
+          return result;
+        };
+        target[key] = (...args: unknown[]) => {
+          const store = storage.getStore();
+          return store ? scoped(store, args) : original(...args);
+        };
+      } else if (value && typeof value === 'object' && !Array.isArray(value) && depth < 2) {
+        wrap(value as Record<string, unknown>, method, depth + 1);
+      }
+    }
+  };
+  for (const key of Object.keys(harness.ctx)) {
+    const value = (harness.ctx as unknown as Record<string, unknown>)[key];
+    if (!UNSCOPED_CONTEXT_KEYS.has(key) && value && typeof value === 'object') {
+      wrap(value as Record<string, unknown>, key, 1);
+    }
+  }
+  return model;
 }
 
 export function assertCallStartedInsideDeadline(label: string, runStartedAt: number, now: number): void {
