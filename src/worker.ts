@@ -20,6 +20,16 @@ import {
 
 import { getGitHubAgentToolDeclaration, GITHUB_AGENT_TOOLS } from './github-agent-tools.ts';
 import {
+  buildGitHubAppCacheKey,
+  getGitHubAppBotLogin,
+  getGitHubAppInstallationToken,
+  GitHubAppAuthError,
+  normalizeGitHubAppBinding,
+  normalizeGitHubAppBindings,
+  type GitHubAppBinding,
+  type GitHubAppBindings
+} from './github-app-auth.ts';
+import {
   publishLocalBranchForPullRequest,
   type PublishLocalBranchInput,
   type PublishedBranch
@@ -636,6 +646,8 @@ interface GitHubSyncSettings {
 }
 
 interface GitHubSyncConfig {
+  githubAppBindings?: GitHubAppBindings;
+  githubAppPrivateKeyRefs?: GitHubTokenRefs;
   githubTokenRefs?: GitHubTokenRefs;
   githubTokenRef?: string;
   paperclipBoardApiTokenRefs?: PaperclipBoardApiTokenRefs;
@@ -3032,6 +3044,14 @@ function toSecretRefBinding(secretId: string): EnvSecretRefBinding {
 
 function getGitHubTokenRefConfigPath(companyId: string): string {
   return `githubTokenRefs.${companyId}`;
+}
+
+function getGitHubAppPrivateKeyRefConfigPath(companyId: string): string {
+  return `githubAppPrivateKeyRefs.${companyId}`;
+}
+
+function getGitHubAppPrivateKeyCandidateRefConfigPath(companyId: string): string {
+  return `githubAppPrivateKeyCandidateRefs.${companyId}`;
 }
 
 function getGitHubTokenCandidateRefConfigPath(companyId: string): string {
@@ -5704,10 +5724,14 @@ function normalizeConfig(value: unknown): GitHubSyncConfig {
   const record = value as Record<string, unknown>;
   const githubTokenRefs = normalizeGitHubTokenRefs(record.githubTokenRefs);
   const githubTokenRef = normalizeGitHubTokenRef(record.githubTokenRef);
+  const githubAppBindings = normalizeGitHubAppBindings(record.githubAppBindings);
+  const githubAppPrivateKeyRefs = normalizeGitHubTokenRefs(record.githubAppPrivateKeyRefs);
   const paperclipBoardApiTokenRefs = normalizePaperclipBoardApiTokenRefs(record.paperclipBoardApiTokenRefs);
   const paperclipApiBaseUrl = normalizePaperclipApiBaseUrl(record.paperclipApiBaseUrl);
 
   return {
+    ...(githubAppBindings ? { githubAppBindings } : {}),
+    ...(githubAppPrivateKeyRefs ? { githubAppPrivateKeyRefs } : {}),
     ...(githubTokenRefs ? { githubTokenRefs } : {}),
     ...(githubTokenRef ? { githubTokenRef } : {}),
     ...(paperclipBoardApiTokenRefs ? { paperclipBoardApiTokenRefs } : {}),
@@ -16818,6 +16842,82 @@ function getConfiguredGithubTokenSource(
   return {};
 }
 
+interface ConfiguredGitHubAppSource {
+  binding: GitHubAppBinding;
+  secretRef: string;
+  configPath: string;
+  cacheKey: string;
+}
+
+/**
+ * The company's GitHub App binding, or `undefined` when the company uses the saved token. App
+ * auth is company-scoped only. A half-saved binding (ids without a key, or a key without ids) fails
+ * closed instead of silently falling back to the token, so an operator never believes the App is in use.
+ */
+function getConfiguredGitHubAppSource(
+  config: Pick<GitHubSyncConfig, 'githubAppBindings' | 'githubAppPrivateKeyRefs'> | null | undefined,
+  companyId?: string
+): ConfiguredGitHubAppSource | undefined {
+  const normalizedCompanyId = normalizeCompanyId(companyId);
+  if (!normalizedCompanyId) {
+    return undefined;
+  }
+
+  const binding = config?.githubAppBindings?.[normalizedCompanyId];
+  const secretRef = normalizeSecretRef(config?.githubAppPrivateKeyRefs?.[normalizedCompanyId]);
+  if (!binding && !secretRef) {
+    return undefined;
+  }
+  if (!binding || !secretRef) {
+    throw new GitHubAppAuthError(
+      'GitHub App authentication is only partly configured. Save the App id, installation id and private key together, or remove the App binding to use the saved token.'
+    );
+  }
+
+  return {
+    binding,
+    secretRef,
+    configPath: getGitHubAppPrivateKeyRefConfigPath(normalizedCompanyId),
+    cacheKey: buildGitHubAppCacheKey(normalizedCompanyId, binding, secretRef)
+  };
+}
+
+function createGitHubAppPrivateKeyReader(
+  ctx: PluginSetupContext,
+  companyId: string,
+  secretRef: string,
+  configPath: string
+): () => Promise<string> {
+  return async () => {
+    let privateKey: string;
+    try {
+      privateKey = (await resolvePluginSecret(ctx, secretRef, { companyId, configPath })).trim();
+    } catch {
+      throw new GitHubAppAuthError(
+        'Unable to resolve the configured GitHub App private key secret. Save the GitHub App private key again before retrying.'
+      );
+    }
+    if (!privateKey) {
+      throw new GitHubAppAuthError(
+        'The configured GitHub App private key secret resolved to no value. Save the GitHub App private key again before retrying.'
+      );
+    }
+    return privateKey;
+  };
+}
+
+async function resolveGitHubAppInstallationTokenForCompany(
+  ctx: PluginSetupContext,
+  companyId: string,
+  source: ConfiguredGitHubAppSource
+): Promise<string> {
+  return getGitHubAppInstallationToken({
+    cacheKey: source.cacheKey,
+    binding: source.binding,
+    getPrivateKey: createGitHubAppPrivateKeyReader(ctx, companyId, source.secretRef, source.configPath)
+  });
+}
+
 function getConfiguredGithubTokenRef(
   settings: Pick<GitHubSyncSettings, 'githubTokenRefs' | 'githubTokenRef'> | null | undefined,
   config: GitHubSyncConfig,
@@ -16836,7 +16936,12 @@ function hasConfiguredGithubToken(
     return true;
   }
 
-  if (normalizeCompanyId(companyId)) {
+  const scopedCompanyId = normalizeCompanyId(companyId);
+  if (scopedCompanyId && (config.githubAppBindings?.[scopedCompanyId] || config.githubAppPrivateKeyRefs?.[scopedCompanyId])) {
+    return true;
+  }
+
+  if (scopedCompanyId) {
     return false;
   }
 
@@ -17005,6 +17110,12 @@ async function resolveGithubToken(
 ): Promise<string> {
   const settings = options.settings ?? normalizeSettings(await ctx.state.get(SETTINGS_SCOPE));
   const config = options.config ?? await getResolvedConfig(ctx, options.companyId);
+  const appSource = getConfiguredGitHubAppSource(config, options.companyId);
+  if (appSource) {
+    // App auth wins over a saved token for the same company. Removing the App binding restores the
+    // token path unchanged. Errors are the fixed, non-secret messages of GitHubAppAuthError.
+    return resolveGitHubAppInstallationTokenForCompany(ctx, normalizeCompanyId(options.companyId) as string, appSource);
+  }
   const configuredTokenSource = getConfiguredGithubTokenSource(settings, config, options.companyId);
   if (configuredTokenSource.secretRef) {
     try {
@@ -22000,6 +22111,32 @@ function sameNamedValues(left: string[], right: string[]): boolean {
   return normalizedLeft.every((value, index) => value === normalizedRight[index]);
 }
 
+const ASSIGN_TO_CURRENT_USER_APP_AUTH_MESSAGE =
+  'assign_to_current_user is not available while GitHub App authentication is active: the App acts as a bot, not as a user, so there is no current user to assign. Assign a named user with update_issue instead.';
+
+async function assertAssignToCurrentUserSupported(ctx: PluginSetupContext, companyId?: string): Promise<void> {
+  const config = await getResolvedConfig(ctx, companyId);
+  if (getConfiguredGitHubAppSource(config, companyId)) {
+    throw new Error(ASSIGN_TO_CURRENT_USER_APP_AUTH_MESSAGE);
+  }
+}
+
+/**
+ * An installation token cannot call `GET /user`, so the App's identity is its bot login, read from
+ * `GET /app` with the App JWT. This validates the whole chain (key, JWT, installation token) and
+ * returns the same shape as token validation.
+ */
+async function validateGitHubAppBinding(
+  ctx: PluginSetupContext,
+  params: { companyId: string; binding: GitHubAppBinding; secretRef: string; configPath: string }
+): Promise<TokenValidationResult> {
+  const getPrivateKey = createGitHubAppPrivateKeyReader(ctx, params.companyId, params.secretRef, params.configPath);
+  const cacheKey = buildGitHubAppCacheKey(params.companyId, params.binding, params.secretRef);
+  const login = await getGitHubAppBotLogin({ cacheKey, binding: params.binding, getPrivateKey });
+  await getGitHubAppInstallationToken({ cacheKey, binding: params.binding, getPrivateKey });
+  return { login };
+}
+
 async function validateGithubToken(ctx: PluginSetupContext, token: string): Promise<TokenValidationResult> {
   const octokit = createGitHubOctokit(ctx, token.trim(), {
     logFailures: false,
@@ -24474,6 +24611,7 @@ function registerGitHubAgentTools(ctx: PluginSetupContext): void {
     async (params, runCtx) => executeTrackedGitHubMutation(ctx, 'assign_to_current_user', params, runCtx, async () => {
       const input = getToolInputRecord(params);
       const target = await resolveGitHubIssueToolTarget(ctx, runCtx, input);
+      await assertAssignToCurrentUserSupported(ctx, runCtx.companyId);
       const octokit = await createAgentToolOctokit(runCtx, 'assign_to_current_user', target.repository);
       const [currentResponse, authenticatedUserResponse] = await Promise.all([
         octokit.rest.issues.get({
@@ -25676,6 +25814,11 @@ const plugin = definePlugin({
         agentToolAccess,
         paperclipApiBaseUrlConfigured: Boolean(normalizePaperclipApiBaseUrl(config.paperclipApiBaseUrl)),
         githubTokenConfigured,
+        githubAppConfigured: Boolean(
+          requestedCompanyId
+          && config.githubAppBindings?.[requestedCompanyId]
+          && config.githubAppPrivateKeyRefs?.[requestedCompanyId]
+        ),
         paperclipBoardAccessConfigured: requestedCompanyId
           ? hasConfiguredPaperclipBoardAccess(settingsForResponse, config, requestedCompanyId)
           : hasConfiguredPaperclipBoardAccessForMappings(settingsForResponse, config, scopedMappings),
@@ -26053,6 +26196,28 @@ const plugin = definePlugin({
         throw new Error('The configured GitHub token secret resolved to no value. Save the GitHub token again before retrying.');
       }
       return validateGithubToken(ctx, token);
+    });
+
+    ctx.actions.register('settings.validateGitHubApp', async (input, actionContext) => {
+      const record = normalizeActionRecord(input, actionContext);
+      rejectRawCredentialActionFields(record, ['token', 'githubToken', 'privateKey', 'githubAppPrivateKey']);
+      rejectRawCredentialReferenceActionFields(record, ['githubAppPrivateKeyRef', 'githubAppPrivateKeyCandidateRef']);
+      const companyId = normalizeCompanyId(record.companyId);
+      const binding = normalizeGitHubAppBinding(record);
+      const savedRef = normalizeSecretRef(record.githubAppPrivateKeyRef);
+      const candidateRef = normalizeSecretRef(record.githubAppPrivateKeyCandidateRef);
+      if (!companyId || !binding || Boolean(savedRef) === Boolean(candidateRef)) {
+        throw new Error('A company id, GitHub App id, installation id and private key secret ref are required to validate the GitHub App.');
+      }
+      const secretRef = (candidateRef ?? savedRef) as string;
+      return validateGitHubAppBinding(ctx, {
+        companyId,
+        binding,
+        secretRef,
+        configPath: candidateRef
+          ? getGitHubAppPrivateKeyCandidateRefConfigPath(companyId)
+          : getGitHubAppPrivateKeyRefConfigPath(companyId)
+      });
     });
 
     ctx.actions.register('settings.ensureGitHubTokenAvailable', async (input, actionContext) => {

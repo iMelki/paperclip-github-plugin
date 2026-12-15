@@ -241,7 +241,7 @@ export const GITHUB_AGENT_TOOLS: PluginToolDeclaration[] = [
   {
     name: 'assign_to_current_user',
     displayName: 'Assign To Current User',
-    description: 'Assign a GitHub issue to the GitHub user authenticated by the saved token, preserving any existing assignees.',
+    description: 'Assign a GitHub issue to the GitHub user authenticated by the saved token, preserving any existing assignees. Not available when the company uses GitHub App authentication: an App is a bot, not a user, so this tool refuses.',
     parametersSchema: {
       type: 'object',
       additionalProperties: false,

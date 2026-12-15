@@ -1,0 +1,344 @@
+// GitHub App authentication through the real worker: sync uses a minted installation token, mint
+// failures stop every GitHub call, identity falls back to the App bot, assign_to_current_user refuses,
+// and a company without an App binding keeps the saved-token path unchanged.
+import { strict as assert } from 'node:assert';
+import { generateKeyPairSync } from 'node:crypto';
+import test from 'node:test';
+
+import { createTestHarness } from '@paperclipai/plugin-sdk/testing';
+
+import { clearGitHubAppAuthCaches } from '../src/github-app-auth.ts';
+import manifest from '../src/manifest.ts';
+
+const COMPANY_ID = 'company-1';
+const PAT_VALUE = 'ghp_personalAccessTokenValue';
+const PAT_SECRET_ID = 'secret-pat';
+const KEY_SECRET_ID = 'secret-app-key';
+const CANDIDATE_KEY_SECRET_ID = 'secret-app-key-candidate';
+const INSTALLATION_TOKEN = 'ghs_installationTokenValue0123456789';
+const APP_ID = 424242;
+const INSTALLATION_ID = 777;
+const SLUG = 'example-sync-app';
+const { privateKey: PRIVATE_KEY_PEM } = generateKeyPairSync('rsa', {
+  modulusLength: 2048,
+  privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+  publicKeyEncoding: { type: 'spki', format: 'pem' }
+});
+const PRIVATE_KEY_BODY = PRIVATE_KEY_PEM.split('\n')[1] ?? '';
+
+let importSerial = 0;
+async function importFreshWorker(): Promise<typeof import('../src/worker.ts').default> {
+  importSerial += 1;
+  return (await import(new URL(`../src/worker.ts?github-app-worker=${importSerial}`, import.meta.url).href)).default;
+}
+
+function refId(ref: unknown): string {
+  if (typeof ref === 'string') return ref;
+  const id = (ref as { secretId?: unknown } | null)?.secretId;
+  return typeof id === 'string' ? id : '';
+}
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json; charset=utf-8' } });
+}
+
+function requestUrl(input: unknown): URL {
+  if (typeof input === 'string') return new URL(input);
+  if (input instanceof URL) return input;
+  return new URL(String((input as { url?: unknown }).url));
+}
+
+function requestMethod(input: unknown, init?: RequestInit): string {
+  if (typeof input === 'string' || input instanceof URL) return (init?.method ?? 'GET').toUpperCase();
+  return String((input as { method?: unknown }).method ?? init?.method ?? 'GET').toUpperCase();
+}
+
+function requestAuthorization(input: unknown, init?: RequestInit): string | null {
+  const headers = new Headers(
+    typeof input === 'string' || input instanceof URL
+      ? init?.headers
+      : (input as { headers?: HeadersInit }).headers ?? init?.headers
+  );
+  return headers.get('authorization');
+}
+
+interface GitHubCall {
+  method: string;
+  path: string;
+  authorization: string | null;
+}
+
+interface AppHarnessOptions {
+  withApp?: boolean;
+  partialApp?: boolean;
+  withPat?: boolean;
+  mintStatus?: number;
+}
+
+async function createHarness(options: AppHarnessOptions = {}) {
+  clearGitHubAppAuthCaches();
+  const plugin = await importFreshWorker();
+  const withApp = options.withApp ?? true;
+  const withPat = options.withPat ?? true;
+  const harness = createTestHarness({
+    manifest,
+    config: {
+      ...(withPat ? { githubTokenRefs: { [COMPANY_ID]: { type: 'secret_ref', secretId: PAT_SECRET_ID } } } : {}),
+      ...(withApp
+        ? {
+            ...(options.partialApp ? {} : { githubAppBindings: { [COMPANY_ID]: { appId: APP_ID, installationId: INSTALLATION_ID } } }),
+            githubAppPrivateKeyRefs: { [COMPANY_ID]: { type: 'secret_ref', secretId: KEY_SECRET_ID } }
+          }
+        : {})
+    }
+  });
+  const secretReads: string[] = [];
+  harness.ctx.secrets.resolve = async (ref) => {
+    const id = refId(ref);
+    secretReads.push(id);
+    if (id === PAT_SECRET_ID) return PAT_VALUE;
+    if (id === KEY_SECRET_ID || id === CANDIDATE_KEY_SECRET_ID) return PRIVATE_KEY_PEM;
+    throw new Error(`Unexpected secret reference: ${id}`);
+  };
+  await plugin.definition.setup(harness.ctx);
+  return { harness, secretReads };
+}
+
+async function withGitHubFetch<T>(
+  options: { mintStatus?: number; extra?: (call: GitHubCall, url: URL, init?: RequestInit) => Response | undefined },
+  run: (calls: GitHubCall[]) => Promise<T>
+): Promise<T> {
+  const originalFetch = globalThis.fetch;
+  const calls: GitHubCall[] = [];
+  globalThis.fetch = async (input, init) => {
+    const url = requestUrl(input);
+    const call: GitHubCall = {
+      method: requestMethod(input, init),
+      path: `${url.host}${url.pathname}`,
+      authorization: requestAuthorization(input, init)
+    };
+    calls.push(call);
+    if (url.pathname.startsWith('/api/')) {
+      return jsonResponse({});
+    }
+    if (url.pathname === `/app/installations/${INSTALLATION_ID}/access_tokens`) {
+      return options.mintStatus && options.mintStatus >= 400
+        ? jsonResponse({ message: `Bad credentials ${INSTALLATION_TOKEN}` }, options.mintStatus)
+        : jsonResponse({ token: INSTALLATION_TOKEN, expires_at: new Date(Date.now() + 3_600_000).toISOString() }, 201);
+    }
+    if (url.pathname === '/app') {
+      return jsonResponse({ slug: SLUG, id: APP_ID });
+    }
+    const extra = options.extra?.(call, url, init);
+    if (extra) return extra;
+    if (url.pathname === '/repos/paperclipai/example-repo/issues') {
+      return jsonResponse([]);
+    }
+    if (url.pathname === '/graphql') {
+      return jsonResponse({ data: { repository: { issues: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] } } } });
+    }
+    throw new Error(`Unexpected request: ${call.method} ${url.toString()}`);
+  };
+  try {
+    return await run(calls);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+}
+
+async function saveMapping(harness: Awaited<ReturnType<typeof createHarness>>['harness']) {
+  await harness.performAction('settings.saveRegistration', {
+    companyId: COMPANY_ID,
+    mappings: [
+      {
+        id: 'mapping-a',
+        repositoryUrl: 'paperclipai/example-repo',
+        paperclipProjectName: 'Engineering',
+        paperclipProjectId: 'project-1',
+        companyId: COMPANY_ID
+      }
+    ],
+    syncState: { status: 'idle' }
+  });
+}
+
+function assertNoSecrets(label: string, value: unknown) {
+  const rendered = JSON.stringify(value);
+  for (const secret of [INSTALLATION_TOKEN, PRIVATE_KEY_PEM, PRIVATE_KEY_BODY, PAT_VALUE]) {
+    assert.ok(!rendered.includes(secret.replace(/\n/g, '\\n')) && !rendered.includes(secret), `${label} must not contain a credential`);
+  }
+}
+
+test('sync authenticates GitHub calls with a minted installation token, not the saved token', async () => {
+  const { harness, secretReads } = await createHarness();
+  await saveMapping(harness);
+
+  await withGitHubFetch({}, async (calls) => {
+    const result = (await harness.performAction('sync.runNow', { waitForCompletion: true, companyId: COMPANY_ID })) as {
+      syncState: { status: string };
+    };
+
+    assert.notEqual(result.syncState.status, 'error', JSON.stringify(result.syncState));
+    const mints = calls.filter((call) => call.path === `api.github.com/app/installations/${INSTALLATION_ID}/access_tokens`);
+    assert.equal(mints.length, 1, 'exactly one installation token was minted');
+    assert.equal(mints[0]?.method, 'POST');
+
+    const githubCalls = calls.filter((call) => call.path.startsWith('api.github.com/repos/'));
+    assert.ok(githubCalls.length > 0, 'the sync made GitHub API calls');
+    for (const call of githubCalls) {
+      assert.ok(call.authorization?.includes(INSTALLATION_TOKEN), `${call.path} used the installation token`);
+      assert.ok(!call.authorization?.includes(PAT_VALUE), `${call.path} did not use the saved token`);
+    }
+    assert.ok(!secretReads.includes(PAT_SECRET_ID), 'the saved token secret was never resolved while the App is bound');
+    assert.ok(secretReads.includes(KEY_SECRET_ID));
+  });
+
+  assertNoSecrets('logs', harness.logs);
+  assertNoSecrets('sync state', await harness.getData('settings.registration', { companyId: COMPANY_ID }));
+});
+
+test('a mint failure stops the sync before any GitHub API call and leaks nothing', async () => {
+  const { harness } = await createHarness();
+  await saveMapping(harness);
+
+  await withGitHubFetch({ mintStatus: 401 }, async (calls) => {
+    const result = (await harness.performAction('sync.runNow', { waitForCompletion: true, companyId: COMPANY_ID })) as {
+      syncState: { status: string; errorDetails?: { rawMessage?: string } };
+    };
+
+    assert.equal(result.syncState.status, 'error');
+    assert.match(JSON.stringify(result.syncState), /installation token request failed/i);
+    assert.deepEqual(
+      calls.filter((call) => call.path.startsWith('api.github.com/repos/')),
+      [],
+      'no repository call may be made without a token'
+    );
+    assert.ok(!calls.some((call) => call.authorization?.includes(PAT_VALUE)), 'it must not fall back to the saved token');
+    assertNoSecrets('sync result', result);
+  });
+  assertNoSecrets('logs', harness.logs);
+});
+
+test('half-saved App config fails closed instead of falling back to the saved token', async () => {
+  const { harness } = await createHarness({ partialApp: true });
+  await saveMapping(harness);
+
+  await withGitHubFetch({}, async (calls) => {
+    const result = (await harness.performAction('sync.runNow', { waitForCompletion: true, companyId: COMPANY_ID })) as {
+      syncState: { status: string };
+    };
+    assert.equal(result.syncState.status, 'error');
+    assert.match(JSON.stringify(result.syncState), /only partly configured/);
+    assert.deepEqual(calls.filter((call) => call.path.startsWith('api.github.com/')), []);
+  });
+});
+
+test('a company without an App binding keeps the saved-token path unchanged', async () => {
+  const { harness, secretReads } = await createHarness({ withApp: false });
+  await saveMapping(harness);
+
+  await withGitHubFetch({}, async (calls) => {
+    const result = (await harness.performAction('sync.runNow', { waitForCompletion: true, companyId: COMPANY_ID })) as {
+      syncState: { status: string };
+    };
+    assert.notEqual(result.syncState.status, 'error', JSON.stringify(result.syncState));
+
+    assert.ok(!calls.some((call) => call.path.includes('/app')), 'no App endpoint is called');
+    const githubCalls = calls.filter((call) => call.path.startsWith('api.github.com/repos/'));
+    assert.ok(githubCalls.length > 0);
+    for (const call of githubCalls) {
+      assert.ok(call.authorization?.includes(PAT_VALUE), `${call.path} used the saved token`);
+    }
+    assert.ok(!secretReads.includes(KEY_SECRET_ID));
+  });
+});
+
+test('settings.validateGitHubApp reports the App bot identity from GET /app', async () => {
+  const { harness } = await createHarness({ withApp: false });
+
+  await withGitHubFetch({}, async (calls) => {
+    const result = (await harness.performAction('settings.validateGitHubApp', {
+      companyId: COMPANY_ID,
+      appId: APP_ID,
+      installationId: INSTALLATION_ID,
+      githubAppPrivateKeyCandidateRef: CANDIDATE_KEY_SECRET_ID
+    })) as { login: string };
+
+    assert.equal(result.login, `${SLUG}[bot]`);
+    assert.ok(calls.some((call) => call.path === 'api.github.com/app'));
+    assert.ok(!calls.some((call) => call.path === 'api.github.com/user'), 'an installation identity never calls GET /user');
+    assertNoSecrets('validate result', result);
+  });
+});
+
+test('settings.validateGitHubApp refuses an incomplete request and a rejected key', async () => {
+  const { harness } = await createHarness({ withApp: false });
+
+  await assert.rejects(
+    harness.performAction('settings.validateGitHubApp', { companyId: COMPANY_ID, appId: APP_ID }),
+    /required to validate the GitHub App/
+  );
+
+  await withGitHubFetch({ mintStatus: 401 }, async () => {
+    await assert.rejects(
+      harness.performAction('settings.validateGitHubApp', {
+        companyId: COMPANY_ID,
+        appId: APP_ID,
+        installationId: INSTALLATION_ID,
+        githubAppPrivateKeyCandidateRef: CANDIDATE_KEY_SECRET_ID
+      }),
+      (error: unknown) => {
+        assert.match(String(error), /installation token request failed/);
+        assertNoSecrets('validation error', String(error));
+        return true;
+      }
+    );
+  });
+});
+
+test('assign_to_current_user refuses while App auth is active and makes no GitHub call', async () => {
+  const { harness } = await createHarness();
+  await saveMapping(harness);
+
+  await withGitHubFetch({}, async (calls) => {
+    const result = await harness.executeTool(
+      'assign_to_current_user',
+      { repository: 'paperclipai/example-repo', issueNumber: 12 },
+      { agentId: 'agent-1', runId: 'run-1', companyId: COMPANY_ID, projectId: 'project-1' }
+    );
+
+    assert.match(result.error ?? '', /not available while GitHub App authentication is active/);
+    assert.deepEqual(calls.filter((call) => call.path.startsWith('api.github.com/')), []);
+  });
+});
+
+test('assign_to_current_user still resolves the token owner when no App is bound', async () => {
+  const { harness } = await createHarness({ withApp: false });
+  await saveMapping(harness);
+
+  await withGitHubFetch(
+    {
+      extra: (call, url) => {
+        if (url.pathname === '/repos/paperclipai/example-repo/issues/12' && call.method === 'GET') {
+          return jsonResponse({ id: 1200, number: 12, title: 'Issue', state: 'open', html_url: 'https://github.com/paperclipai/example-repo/issues/12', assignees: [], labels: [] });
+        }
+        if (url.pathname === '/user') {
+          return jsonResponse({ login: 'token-owner' });
+        }
+        if (url.pathname === '/repos/paperclipai/example-repo/issues/12' && call.method === 'PATCH') {
+          return jsonResponse({ id: 1200, number: 12, title: 'Issue', state: 'open', html_url: 'https://github.com/paperclipai/example-repo/issues/12', assignees: [{ login: 'token-owner' }], labels: [] });
+        }
+        return undefined;
+      }
+    },
+    async (calls) => {
+      const result = await harness.executeTool(
+        'assign_to_current_user',
+        { repository: 'paperclipai/example-repo', issueNumber: 12 },
+        { agentId: 'agent-1', runId: 'run-1', companyId: COMPANY_ID, projectId: 'project-1' }
+      );
+      assert.ok(!result.error, result.error);
+      assert.ok(calls.some((call) => call.path === 'api.github.com/user'));
+    }
+  );
+});
