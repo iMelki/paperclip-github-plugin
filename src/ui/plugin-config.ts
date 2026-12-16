@@ -29,8 +29,9 @@ export interface GitHubSyncPluginConfig extends Record<string, unknown> {
 }
 
 export interface GitHubSyncPluginConfigPatch extends Record<string, unknown> {
-  githubAppBindings?: PluginConfigGitHubAppBindings;
-  githubAppPrivateKeyRefs?: Record<string, PluginConfigSecretRefInput>;
+  /** A company entry set to `null` removes that company's binding. */
+  githubAppBindings?: Record<string, PluginConfigGitHubAppBinding | null>;
+  githubAppPrivateKeyRefs?: Record<string, PluginConfigSecretRefInput | null>;
   githubTokenRefs?: Record<string, PluginConfigSecretRefInput>;
   paperclipBoardApiTokenRefs?: Record<string, PluginConfigSecretRefInput>;
   paperclipApiBaseUrl?: string;
@@ -236,6 +237,11 @@ export function mergePluginConfig(
 
   if ('githubAppBindings' in patch) {
     const merged = { ...(currentAppBindings ?? {}), ...(patchAppBindings ?? {}) };
+    for (const [removedCompanyId, entry] of Object.entries(patch.githubAppBindings ?? {})) {
+      if (entry === null) {
+        delete merged[removedCompanyId];
+      }
+    }
     if (Object.keys(merged).length > 0) {
       next.githubAppBindings = merged;
     } else {
@@ -247,6 +253,11 @@ export function mergePluginConfig(
 
   if ('githubAppPrivateKeyRefs' in patch) {
     const merged = { ...(currentAppKeyRefs ?? {}), ...(patchAppKeyRefs ?? {}) };
+    for (const [removedCompanyId, entry] of Object.entries(patch.githubAppPrivateKeyRefs ?? {})) {
+      if (entry === null) {
+        delete merged[removedCompanyId];
+      }
+    }
     if (Object.keys(merged).length > 0) {
       next.githubAppPrivateKeyRefs = merged;
     } else {

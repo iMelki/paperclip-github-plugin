@@ -73,6 +73,7 @@ interface AppHarnessOptions {
   partialApp?: boolean;
   withPat?: boolean;
   mintStatus?: number;
+  config?: Record<string, unknown>;
 }
 
 async function createHarness(options: AppHarnessOptions = {}) {
@@ -82,7 +83,7 @@ async function createHarness(options: AppHarnessOptions = {}) {
   const withPat = options.withPat ?? true;
   const harness = createTestHarness({
     manifest,
-    config: {
+    config: options.config ?? {
       ...(withPat ? { githubTokenRefs: { [COMPANY_ID]: { type: 'secret_ref', secretId: PAT_SECRET_ID } } } : {}),
       ...(withApp
         ? {
@@ -101,7 +102,7 @@ async function createHarness(options: AppHarnessOptions = {}) {
     throw new Error(`Unexpected secret reference: ${id}`);
   };
   await plugin.definition.setup(harness.ctx);
-  return { harness, secretReads };
+  return { harness, secretReads, plugin };
 }
 
 async function withGitHubFetch<T>(
@@ -341,4 +342,183 @@ test('assign_to_current_user still resolves the token owner when no App is bound
       assert.ok(calls.some((call) => call.path === 'api.github.com/user'));
     }
   );
+});
+
+const PAT_REF = { type: 'secret_ref', secretId: PAT_SECRET_ID };
+const KEY_REF = { type: 'secret_ref', secretId: KEY_SECRET_ID };
+const BINDING = { appId: APP_ID, installationId: INSTALLATION_ID };
+const mintCount = (calls: GitHubCall[]) =>
+  calls.filter((call) => call.path === `api.github.com/app/installations/${INSTALLATION_ID}/access_tokens`).length;
+const repoCalls = (calls: GitHubCall[]) => calls.filter((call) => call.path.startsWith('api.github.com/repos/'));
+
+for (const [label, appConfig] of [
+  ['installation id 0 and no key ref', { githubAppBindings: { [COMPANY_ID]: { appId: 123, installationId: 0 } } }],
+  ['valid ids and an empty key ref', { githubAppBindings: { [COMPANY_ID]: BINDING }, githubAppPrivateKeyRefs: { [COMPANY_ID]: { type: 'secret_ref', secretId: '' } } }],
+  ['valid ids and a pasted PEM as the key ref', { githubAppBindings: { [COMPANY_ID]: BINDING }, githubAppPrivateKeyRefs: { [COMPANY_ID]: PRIVATE_KEY_PEM } }],
+  ['a key ref and unusable ids', { githubAppBindings: { [COMPANY_ID]: { appId: 'abc', installationId: 1 } }, githubAppPrivateKeyRefs: { [COMPANY_ID]: KEY_REF } }]
+] as const) {
+  test(`malformed stored App config (${label}) is refused and never falls back to the saved token`, async () => {
+    const { harness, secretReads } = await createHarness({
+      config: { githubTokenRefs: { [COMPANY_ID]: PAT_REF }, ...appConfig }
+    });
+    await saveMapping(harness);
+
+    await withGitHubFetch({}, async (calls) => {
+      const result = (await harness.performAction('sync.runNow', { waitForCompletion: true, companyId: COMPANY_ID })) as {
+        syncState: { status: string };
+      };
+      assert.equal(result.syncState.status, 'error');
+      assert.match(JSON.stringify(result.syncState), /only partly configured or invalid/);
+      assert.deepEqual(calls.filter((call) => call.path.startsWith('api.github.com/')), []);
+      assert.ok(!secretReads.includes(PAT_SECRET_ID), 'the saved token was not even resolved');
+    });
+  });
+}
+
+test('validating a candidate does not warm the active binding cache', async () => {
+  const { harness } = await createHarness();
+  await saveMapping(harness);
+
+  await withGitHubFetch({}, async (calls) => {
+    await harness.performAction('settings.validateGitHubApp', {
+      companyId: COMPANY_ID,
+      appId: APP_ID,
+      installationId: INSTALLATION_ID,
+      // The same secret id as the active key, so a shared cache entry would be visible to the active run.
+      githubAppPrivateKeyCandidateRef: KEY_SECRET_ID
+    });
+    assert.equal(mintCount(calls), 1);
+    await harness.performAction('sync.runNow', { waitForCompletion: true, companyId: COMPANY_ID });
+    assert.equal(mintCount(calls), 2, 'the active run minted its own token instead of reusing the candidate check');
+  });
+});
+
+test('a warm cache still needs the active key secret: when it stops resolving, no cached token is used', async () => {
+  const { harness } = await createHarness();
+  await saveMapping(harness);
+
+  await withGitHubFetch({}, async (calls) => {
+    await harness.performAction('sync.runNow', { waitForCompletion: true, companyId: COMPANY_ID });
+    assert.equal(mintCount(calls), 1);
+    const repoCallsBefore = repoCalls(calls).length;
+    assert.ok(repoCallsBefore > 0);
+
+    harness.ctx.secrets.resolve = async () => {
+      throw new Error('binding removed');
+    };
+    const result = (await harness.performAction('sync.runNow', { waitForCompletion: true, companyId: COMPANY_ID })) as {
+      syncState: { status: string };
+    };
+    assert.equal(result.syncState.status, 'error');
+    assert.equal(repoCalls(calls).length, repoCallsBefore, 'no GitHub call was made with the cached token');
+  });
+});
+
+test('a config change clears the cached installation token', async () => {
+  const { harness, plugin } = await createHarness();
+  await saveMapping(harness);
+
+  await withGitHubFetch({}, async (calls) => {
+    await harness.performAction('sync.runNow', { waitForCompletion: true, companyId: COMPANY_ID });
+    await harness.performAction('sync.runNow', { waitForCompletion: true, companyId: COMPANY_ID });
+    assert.equal(mintCount(calls), 1, 'second run reused the cached token');
+    await plugin.definition.onConfigChanged?.({}, { companyId: COMPANY_ID } as never);
+    await harness.performAction('sync.runNow', { waitForCompletion: true, companyId: COMPANY_ID });
+    assert.equal(mintCount(calls), 2, 'the run after a config change minted a fresh token');
+  });
+});
+
+for (const status of [401, 500] as const) {
+  test(`a ${status} on a repository call after minting logs structured diagnostics and leaks no credential`, async () => {
+    const { harness } = await createHarness();
+    await saveMapping(harness);
+    const leak = `upstream echoed ${INSTALLATION_TOKEN} and ghs_zzzzzzzzzzzzzzzzzzzzzzzz9999 ${PRIVATE_KEY_PEM}`;
+
+    await withGitHubFetch(
+      {
+        extra: (_call, url) =>
+          url.pathname === '/repos/paperclipai/example-repo/issues' ? jsonResponse({ message: leak }, status) : undefined
+      },
+      async (calls) => {
+        const result = (await harness.performAction('sync.runNow', { waitForCompletion: true, companyId: COMPANY_ID })) as {
+          syncState: { status: string };
+        };
+        assert.equal(result.syncState.status, 'error');
+        assert.ok(repoCalls(calls).length > 0, 'the failing call really ran with the minted token');
+        assertNoSecrets('sync result', result);
+        assert.ok(!JSON.stringify(result).includes('ghs_zzzz'));
+      }
+    );
+    const failureLogs = harness.logs.filter((entry) => entry.message === 'GitHub API request failed.');
+    assert.ok(failureLogs.length > 0);
+    for (const entry of failureLogs) {
+      assert.equal(entry.meta?.status, status);
+      assert.equal(entry.meta?.authKind, 'github_app');
+      assert.ok(!('error' in (entry.meta ?? {})) && !('responseMessage' in (entry.meta ?? {})), 'no upstream free text is logged');
+    }
+    assertNoSecrets('logs', harness.logs);
+    assert.ok(!JSON.stringify(harness.logs).includes('ghs_zzzz'));
+  });
+}
+
+test('an unscoped sync uses the single complete App binding instead of a saved token', async () => {
+  const { harness, secretReads } = await createHarness();
+  await saveMapping(harness);
+
+  await withGitHubFetch({}, async (calls) => {
+    const result = (await harness.performAction('sync.runNow', { waitForCompletion: true })) as { syncState: { status: string } };
+    assert.notEqual(result.syncState.status, 'error', JSON.stringify(result.syncState));
+    assert.equal(mintCount(calls), 1);
+    for (const call of repoCalls(calls)) {
+      assert.ok(call.authorization?.includes(INSTALLATION_TOKEN));
+    }
+    assert.ok(!secretReads.includes(PAT_SECRET_ID));
+  });
+});
+
+test('an unscoped call fails closed when several companies have App config, never using a saved token', async () => {
+  const { harness, secretReads } = await createHarness({
+    config: {
+      githubTokenRefs: { [COMPANY_ID]: PAT_REF },
+      githubAppBindings: { [COMPANY_ID]: BINDING, 'company-2': BINDING },
+      githubAppPrivateKeyRefs: { [COMPANY_ID]: KEY_REF, 'company-2': KEY_REF }
+    }
+  });
+  await saveMapping(harness);
+
+  await withGitHubFetch({}, async (calls) => {
+    const result = (await harness.performAction('sync.runNow', { waitForCompletion: true })) as { syncState: { status: string } };
+    assert.equal(result.syncState.status, 'error');
+    assert.match(JSON.stringify(result.syncState), /no company scope/);
+    assert.deepEqual(calls.filter((call) => call.path.startsWith('api.github.com/')), []);
+    assert.ok(!secretReads.includes(PAT_SECRET_ID));
+  });
+});
+
+test('an App-only setup counts as a configured credential for unscoped settings reads', async () => {
+  const { harness } = await createHarness({ withPat: false });
+  const unscoped = (await harness.getData('settings.registration', {})) as { githubTokenConfigured?: boolean };
+  assert.equal(unscoped.githubTokenConfigured, true);
+  const scoped = (await harness.getData('settings.registration', { companyId: COMPANY_ID })) as {
+    githubTokenConfigured?: boolean;
+    githubAppConfigured?: boolean;
+  };
+  assert.equal(scoped.githubAppConfigured, true);
+});
+
+test('a raw PEM in a secret ref field is rejected before any secret is resolved', async () => {
+  const { harness, secretReads } = await createHarness({ withApp: false });
+  secretReads.length = 0;
+  for (const field of ['githubAppPrivateKeyRef', 'githubAppPrivateKeyCandidateRef']) {
+    await assert.rejects(
+      harness.performAction('settings.validateGitHubApp', {
+        companyId: COMPANY_ID,
+        appId: APP_ID,
+        installationId: INSTALLATION_ID,
+        [field]: PRIVATE_KEY_PEM
+      }),
+      /Raw credential action payloads are not accepted/
+    );
+  }
+  assert.deepEqual(secretReads, []);
 });

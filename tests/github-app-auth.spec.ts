@@ -9,6 +9,9 @@ import {
   clearGitHubAppAuthCaches,
   getGitHubAppBotLogin,
   getGitHubAppInstallationToken,
+  redactCredentials,
+  scrubErrorCredentials,
+  looksLikeRawPrivateKeyValue,
   GitHubAppAuthError,
   GITHUB_APP_JWT_BACKDATE_SECONDS,
   GITHUB_APP_JWT_LIFETIME_SECONDS,
@@ -153,11 +156,11 @@ test('the installation token is cached until 5 minutes before expires_at, then r
     await getGitHubAppInstallationToken({ ...params, nowMs: NOW_MS + 30 * 60_000 });
     await getGitHubAppInstallationToken({ ...params, nowMs: expiresAtMs - REFRESH_MARGIN_MS - 1 });
     assert.equal(calls.length, 1, 'still cached just before the refresh margin');
-    assert.equal(keyReads, 1, 'the private key secret is not resolved again on a cache hit');
+    assert.equal(keyReads, 3, 'the private key secret is resolved through the host on every call, cache hit or not');
 
     await getGitHubAppInstallationToken({ ...params, nowMs: expiresAtMs - REFRESH_MARGIN_MS });
     assert.equal(calls.length, 2, 'refreshed once the 5 minute margin is reached');
-    assert.equal(keyReads, 2);
+    assert.equal(keyReads, 4);
   }
 ));
 
@@ -278,4 +281,104 @@ test('binding normalization accepts numeric ids and rejects partial or invalid b
     buildGitHubAppCacheKey('company-1', BINDING, 'secret-a'),
     buildGitHubAppCacheKey('company-1', BINDING, 'secret-b')
   );
+});
+
+test('a cache hit needs the key secret to still resolve: a removed secret stops token use', withFetch(
+  () => jsonResponse({ token: INSTALLATION_TOKEN, expires_at: new Date(NOW_MS + 3_600_000).toISOString() }, 201),
+  async (calls) => {
+    const params = { cacheKey: 'k10', binding: BINDING, nowMs: NOW_MS };
+    await getGitHubAppInstallationToken({ ...params, getPrivateKey: keyReader() });
+    await assert.rejects(
+      getGitHubAppInstallationToken({
+        ...params,
+        getPrivateKey: async () => {
+          throw new GitHubAppAuthError('Unable to resolve the configured GitHub App private key secret.');
+        }
+      }),
+      /Unable to resolve/
+    );
+    assert.equal(calls.length, 1);
+  }
+));
+
+test('a rotated key value under the same secret ref never reuses the old token', withFetch(
+  () => jsonResponse({ token: INSTALLATION_TOKEN, expires_at: new Date(NOW_MS + 3_600_000).toISOString() }, 201),
+  async (calls) => {
+    const { privateKey: otherKey } = generateKeyPairSync('rsa', {
+      modulusLength: 2048,
+      privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+      publicKeyEncoding: { type: 'spki', format: 'pem' }
+    });
+    const params = { cacheKey: 'k11', binding: BINDING, nowMs: NOW_MS };
+    await getGitHubAppInstallationToken({ ...params, getPrivateKey: keyReader() });
+    await getGitHubAppInstallationToken({ ...params, getPrivateKey: async () => otherKey });
+    assert.equal(calls.length, 2);
+  }
+));
+
+test('an uncached (candidate) validation neither reads nor writes the token cache', withFetch(
+  () => jsonResponse({ token: INSTALLATION_TOKEN, expires_at: new Date(NOW_MS + 3_600_000).toISOString() }, 201),
+  async (calls) => {
+    const params = { cacheKey: 'k12', binding: BINDING, getPrivateKey: keyReader(), nowMs: NOW_MS };
+    await getGitHubAppInstallationToken({ ...params, useCache: false });
+    await getGitHubAppInstallationToken({ ...params, useCache: false });
+    assert.equal(calls.length, 2, 'every uncached call mints');
+    await getGitHubAppInstallationToken(params);
+    assert.equal(calls.length, 3, 'the active binding did not see a cached candidate token');
+  }
+));
+
+test('an older in-flight mint cannot evict a newer one or write a stale cache entry', async () => {
+  clearGitHubAppAuthCaches();
+  const originalFetch = globalThis.fetch;
+  const gates: Array<() => void> = [];
+  let fetches = 0;
+  globalThis.fetch = async () => {
+    fetches += 1;
+    await new Promise<void>((resolve) => gates.push(resolve));
+    return jsonResponse({ token: `${INSTALLATION_TOKEN}${fetches}`, expires_at: new Date(Date.now() + 3_600_000).toISOString() }, 201);
+  };
+  try {
+    const params = { cacheKey: 'k13', binding: BINDING, getPrivateKey: keyReader() };
+    const first = getGitHubAppInstallationToken(params);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    clearGitHubAppAuthCaches();
+    const second = getGitHubAppInstallationToken(params);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(fetches, 2);
+
+    gates[0]?.();
+    await first;
+    const third = getGitHubAppInstallationToken(params);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(fetches, 2, 'the third caller joins the newer in-flight mint');
+    gates[1]?.();
+    await Promise.all([second, third]);
+  } finally {
+    globalThis.fetch = originalFetch;
+    clearGitHubAppAuthCaches();
+  }
+});
+
+test('credentials are scrubbed from upstream errors in place, keeping status and headers', () => {
+  const error = Object.assign(new Error(`failed with ${INSTALLATION_TOKEN} and ghs_abcdefghijklmnopqrstuvwxyz0123`), {
+    status: 500,
+    response: { status: 500, headers: { 'x-github-request-id': 'ABC' }, data: { message: `echo ${INSTALLATION_TOKEN}`, errors: [{ message: PRIVATE_KEY_PEM }] } }
+  });
+  scrubErrorCredentials(error, [INSTALLATION_TOKEN]);
+  const rendered = JSON.stringify({ message: error.message, stack: error.stack, response: error.response });
+  assert.ok(!rendered.includes(INSTALLATION_TOKEN));
+  assert.ok(!rendered.includes('ghs_abcdefghij'));
+  assert.ok(!rendered.includes('BEGIN PRIVATE KEY'));
+  assert.equal(error.status, 500);
+  assert.equal(error.response.headers['x-github-request-id'], 'ABC');
+  assert.equal(redactCredentials('a ghp_abcdefghijklmnopqrstu b'), 'a [REDACTED] b');
+});
+
+test('a raw PEM or multi-word value is not a secret ref', () => {
+  assert.equal(looksLikeRawPrivateKeyValue(PRIVATE_KEY_PEM), true);
+  assert.equal(looksLikeRawPrivateKeyValue('-----BEGIN RSA PRIVATE KEY-----'), true);
+  assert.equal(looksLikeRawPrivateKeyValue('two words'), true);
+  assert.equal(looksLikeRawPrivateKeyValue('11111111-2222-4333-8444-555555555555'), false);
+  assert.equal(looksLikeRawPrivateKeyValue('app-key-secret'), false);
 });

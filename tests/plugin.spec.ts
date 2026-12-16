@@ -6607,6 +6607,83 @@ test('patchPluginConfig keeps GitHub App secret refs and ids when patching an un
   }
 });
 
+function stubPluginConfigHost(configJson: unknown, refuseSecretRefsOnFirstWrite: boolean) {
+  const postBodies: Array<{ configJson: Record<string, unknown> }> = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+    const url = getRequestUrl(input);
+    const method = (init?.method ?? 'GET').toUpperCase();
+    if (url === '/api/plugins/plugin-1/config?companyId=company-1' && method === 'GET') {
+      return jsonResponse({ configJson });
+    }
+    if (url === '/api/plugins/plugin-1/config' && method === 'POST') {
+      postBodies.push(getJsonRequestBody(init) as { configJson: Record<string, unknown> });
+      if (refuseSecretRefsOnFirstWrite && postBodies.length === 1) {
+        return jsonResponse({ error: 'Plugin secret references are disabled until company-scoped plugin config lands' }, 422);
+      }
+      return jsonResponse({ ok: true });
+    }
+    throw new Error(`Unexpected fetch request: ${method} ${url}`);
+  };
+  return { postBodies, restore: () => { globalThis.fetch = originalFetch; } };
+}
+
+const APP_CONFIG_PATCH = {
+  githubAppBindings: { 'company-1': { appId: 424242, installationId: 777 } },
+  githubAppPrivateKeyRefs: { 'company-1': { type: 'secret_ref', secretId: 'app-key-secret' } }
+};
+
+test('GitHub App promotion never takes the secret-ref-stripping retry when the host refuses refs', async () => {
+  const uiModule = await importFreshUiModule() as { patchPluginConfig: (pluginId: string, companyId: string, patch: Record<string, unknown>, options?: Record<string, unknown>) => Promise<void> };
+  const host = stubPluginConfigHost({}, true);
+  try {
+    await assert.rejects(
+      uiModule.patchPluginConfig('plugin-1', 'company-1', APP_CONFIG_PATCH, { allowSecretRefStripFallback: false }),
+      /does not accept plugin secret references.*previous settings were kept/
+    );
+    assert.equal(host.postBodies.length, 1, 'no second, stripped write was attempted');
+  } finally {
+    host.restore();
+  }
+});
+
+test('the generic secret-ref retry never leaves GitHub App ids behind without their key ref', async () => {
+  const uiModule = await importFreshUiModule() as { patchPluginConfig: (pluginId: string, companyId: string, patch: Record<string, unknown>) => Promise<void> };
+  const host = stubPluginConfigHost({}, true);
+  try {
+    await uiModule.patchPluginConfig('plugin-1', 'company-1', { ...APP_CONFIG_PATCH, paperclipApiBaseUrl: 'http://localhost:3100' });
+    assert.equal(host.postBodies.length, 2);
+    const stripped = host.postBodies[1]?.configJson ?? {};
+    assert.equal('githubAppPrivateKeyRefs' in stripped, false);
+    assert.equal('githubAppBindings' in stripped, false, 'ids without a key ref would make every sync fail closed');
+  } finally {
+    host.restore();
+  }
+});
+
+test('a misplaced raw private key field is not relayed back to the host', async () => {
+  const uiModule = await importFreshUiModule() as { patchPluginConfig: (pluginId: string, companyId: string, patch: Record<string, unknown>) => Promise<void> };
+  const host = stubPluginConfigHost({ githubAppPrivateKey: '-----BEGIN PRIVATE KEY-----', privateKey: 'raw', customFlag: true }, false);
+  try {
+    await uiModule.patchPluginConfig('plugin-1', 'company-1', { paperclipApiBaseUrl: 'http://localhost:3100' });
+    assert.deepEqual(host.postBodies[0]?.configJson, { customFlag: true, paperclipApiBaseUrl: 'http://localhost:3100' });
+  } finally {
+    host.restore();
+  }
+});
+
+test('mergePluginConfig removes a company App binding when its patch entry is null', () => {
+  const merged = mergePluginConfig(
+    {
+      githubAppBindings: { 'company-1': { appId: 1, installationId: 2 }, 'company-2': { appId: 3, installationId: 4 } },
+      githubAppPrivateKeyRefs: { 'company-1': 'k1', 'company-2': 'k2' }
+    },
+    { githubAppBindings: { 'company-1': null }, githubAppPrivateKeyRefs: { 'company-1': null } }
+  );
+  assert.deepEqual(merged.githubAppBindings, { 'company-2': { appId: 3, installationId: 4 } });
+  assert.deepEqual(merged.githubAppPrivateKeyRefs, { 'company-2': { type: 'secret_ref', secretId: 'k2' } });
+});
+
 test('hasLegacyPluginSecretRefs only flags secret refs stored as bare secret-id strings', () => {
   assert.equal(hasLegacyPluginSecretRefs(undefined), false);
   assert.equal(hasLegacyPluginSecretRefs({}), false);
