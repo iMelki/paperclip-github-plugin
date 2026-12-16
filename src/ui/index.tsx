@@ -27,6 +27,7 @@ import {
   type CompanySecretSummary
 } from './host-secrets.ts';
 import {
+  bindGitHubAppKeyCandidate,
   buildTokenSaveRegistration,
   describeTokenSaved,
   GitHubAppSaveError,
@@ -12363,13 +12364,12 @@ function GitHubSyncCompanySettingsPage(): React.JSX.Element {
         companyId,
         form: parsed,
         createCandidateSecret: createCompanySecretCandidate,
-        bindCandidate: async (candidate) => {
-          await patchPluginConfig(pluginId, companyId, {
-            githubAppPrivateKeyCandidateRefs: {
-              [companyId]: { type: 'secret_ref', secretId: candidate.id }
-            }
-          });
-        },
+        bindCandidate: (candidate) =>
+          bindGitHubAppKeyCandidate({
+            companyId,
+            secretId: candidate.id,
+            patch: (patch, options) => patchPluginConfig(pluginId, companyId, patch, options)
+          }),
         validateCandidate: (candidate) => validateGitHubApp(candidate) as Promise<{ login: string }>,
         promoteCandidate: async (candidate, candidateValidation) => {
           await promoteGitHubAppBindingWithReadback({

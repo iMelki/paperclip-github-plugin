@@ -6661,6 +6661,30 @@ test('the generic secret-ref retry never leaves GitHub App ids behind without th
   }
 });
 
+test('a failed App candidate bind on a host that refuses secret refs leaves the existing token and board refs untouched', async () => {
+  const uiModule = await importFreshUiModule() as {
+    patchPluginConfig: (pluginId: string, companyId: string, patch: Record<string, unknown>, options?: Record<string, unknown>) => Promise<void>;
+  };
+  const githubAppModule = await import('../src/ui/github-app.ts');
+  const host = stubPluginConfigHost({
+    githubTokenRefs: { 'company-1': { type: 'secret_ref', secretId: 'working-token-secret' } },
+    paperclipBoardApiTokenRefs: { 'company-1': { type: 'secret_ref', secretId: 'working-board-secret' } }
+  }, true);
+  try {
+    await assert.rejects(
+      githubAppModule.bindGitHubAppKeyCandidate({
+        companyId: 'company-1',
+        secretId: 'candidate-secret',
+        patch: (patch, options) => uiModule.patchPluginConfig('plugin-1', 'company-1', patch, options)
+      }),
+      /does not accept plugin secret references/
+    );
+    assert.equal(host.postBodies.length, 1, 'no stripped second write that would drop the working refs');
+  } finally {
+    host.restore();
+  }
+});
+
 test('a misplaced raw private key field is not relayed back to the host', async () => {
   const uiModule = await importFreshUiModule() as { patchPluginConfig: (pluginId: string, companyId: string, patch: Record<string, unknown>) => Promise<void> };
   const host = stubPluginConfigHost({ githubAppPrivateKey: '-----BEGIN PRIVATE KEY-----', privateKey: 'raw', customFlag: true }, false);

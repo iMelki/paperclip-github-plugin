@@ -273,10 +273,10 @@ Instead of a long-lived personal access token, a company can bind a GitHub App. 
 - An installation token cannot call `GET /user`. Settings show the App's bot identity (`<app-slug>[bot]`, read from `GET /app`) in place of the token owner.
 - `assign_to_current_user` refuses while App authentication is active, because an App is a bot and has no current user to assign. Use `update_issue` to assign a named user.
 - Pull requests and comments created through the plugin are authored by the App bot, not by a person.
-- With no company scope (a global sync or settings read) and App config for exactly one company, that single complete binding is used; with App config for several companies the call is refused. It never falls back to a saved token.
-- A present but invalid App configuration (for example installation id `0`, an empty key ref, or a pasted PEM instead of a secret id) is refused instead of silently using the saved token.
+- A run with no company scope is refused while any App config exists (the error says to run it from a company), and it never falls back to a saved token. Company-scoped runs, including the scheduled per-company sync, are unaffected.
+- A present but invalid App configuration (for example installation id `0`, an empty key ref, a pasted PEM instead of a secret id, a corrupted non-object App map, or a stored `null` entry) is refused instead of silently using the saved token.
 - The private key secret is resolved through the host on every credential request and installation tokens are cached per key revision, so removing or rotating the secret takes effect at once. Config changes clear the cache.
-- For App-authenticated requests the worker logs structured diagnostics only (method, path, status, request id) and scrubs credentials from upstream errors.
+- For App-authenticated requests the worker logs structured diagnostics only (method, path, status, request id) and rebuilds upstream API errors from validated fields only (status, method, path, request id and a few fixed phrases), so upstream text never reaches logs, state or callers.
 - Saving a token while the App is active keeps the App bot as the displayed identity; the token is only a fallback if the App binding is removed.
 
 ### Worker-facing Paperclip API URL

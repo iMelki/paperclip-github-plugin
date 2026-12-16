@@ -289,7 +289,8 @@ test('settings.validateGitHubApp refuses an incomplete request and a rejected ke
         githubAppPrivateKeyCandidateRef: CANDIDATE_KEY_SECRET_ID
       }),
       (error: unknown) => {
-        assert.match(String(error), /installation token request failed/);
+        assert.match(String(error), /github_app_error:mint_http_401/);
+        assert.ok(!String(error).includes('Bad credentials'), 'no upstream text in the action error');
         assertNoSecrets('validation error', String(error));
         return true;
       }
@@ -461,19 +462,106 @@ for (const status of [401, 500] as const) {
   });
 }
 
-test('an unscoped sync uses the single complete App binding instead of a saved token', async () => {
-  const { harness, secretReads } = await createHarness();
+test('an unscoped run never uses one company\'s App for another company\'s mappings', async () => {
+  const { harness, secretReads } = await createHarness({
+    config: {
+      githubTokenRefs: { [COMPANY_ID]: PAT_REF, 'company-2': PAT_REF },
+      githubAppBindings: { [COMPANY_ID]: BINDING },
+      githubAppPrivateKeyRefs: { [COMPANY_ID]: KEY_REF }
+    }
+  });
   await saveMapping(harness);
+  await harness.performAction('settings.saveRegistration', {
+    companyId: 'company-2',
+    mappings: [
+      { id: 'mapping-b', repositoryUrl: 'paperclipai/other-repo', paperclipProjectName: 'Other', paperclipProjectId: 'project-2', companyId: 'company-2' }
+    ],
+    syncState: { status: 'idle' }
+  });
 
   await withGitHubFetch({}, async (calls) => {
     const result = (await harness.performAction('sync.runNow', { waitForCompletion: true })) as { syncState: { status: string } };
-    assert.notEqual(result.syncState.status, 'error', JSON.stringify(result.syncState));
-    assert.equal(mintCount(calls), 1);
-    for (const call of repoCalls(calls)) {
-      assert.ok(call.authorization?.includes(INSTALLATION_TOKEN));
-    }
-    assert.ok(!secretReads.includes(PAT_SECRET_ID));
+    assert.equal(result.syncState.status, 'error');
+    assert.match(JSON.stringify(result.syncState), /no company scope/);
+    assert.equal(mintCount(calls), 0, 'no App token was minted for an unscoped run');
+    assert.deepEqual(calls.filter((call) => call.path.startsWith('api.github.com/')), []);
+    assert.ok(!secretReads.includes(PAT_SECRET_ID), 'no saved token was used for it either');
   });
+
+  await withGitHubFetch({}, async (calls) => {
+    const scoped = (await harness.performAction('sync.runNow', { waitForCompletion: true, companyId: COMPANY_ID })) as { syncState: { status: string } };
+    assert.notEqual(scoped.syncState.status, 'error', JSON.stringify(scoped.syncState));
+    assert.equal(mintCount(calls), 1, 'the company-scoped run still uses its own App');
+  });
+});
+
+for (const [label, appConfig] of [
+  ['a string instead of a map', { githubAppBindings: 'corrupted' }],
+  ['an array instead of a map', { githubAppPrivateKeyRefs: [] }],
+  ['null instead of a map', { githubAppBindings: null }],
+  ['a number instead of a map', { githubAppPrivateKeyRefs: 7 }],
+  ['a stored null entry for the company', { githubAppBindings: { [COMPANY_ID]: null } }],
+  ['a stored null key ref entry for the company', { githubAppPrivateKeyRefs: { [COMPANY_ID]: null } }]
+] as const) {
+  test(`corrupted stored App config (${label}) fails closed instead of selecting the saved token`, async () => {
+    const { harness, secretReads } = await createHarness({
+      config: { githubTokenRefs: { [COMPANY_ID]: PAT_REF }, ...appConfig }
+    });
+    await saveMapping(harness);
+    await withGitHubFetch({}, async (calls) => {
+      const result = (await harness.performAction('sync.runNow', { waitForCompletion: true, companyId: COMPANY_ID })) as { syncState: { status: string } };
+      assert.equal(result.syncState.status, 'error');
+      assert.match(JSON.stringify(result.syncState), /only partly configured or invalid/);
+      assert.deepEqual(calls.filter((call) => call.path.startsWith('api.github.com/')), []);
+      assert.ok(!secretReads.includes(PAT_SECRET_ID));
+    });
+  });
+}
+
+test('a config with the App keys simply absent (a deliberate removal) uses the saved token', async () => {
+  const { harness } = await createHarness({ config: { githubTokenRefs: { [COMPANY_ID]: PAT_REF } } });
+  await saveMapping(harness);
+  await withGitHubFetch({}, async (calls) => {
+    const result = (await harness.performAction('sync.runNow', { waitForCompletion: true, companyId: COMPANY_ID })) as { syncState: { status: string } };
+    assert.notEqual(result.syncState.status, 'error', JSON.stringify(result.syncState));
+    assert.equal(mintCount(calls), 0);
+  });
+});
+
+test('credential-like text injected into every upstream error field never reaches the thrown error, logs, state or tools', async () => {
+  const { harness } = await createHarness();
+  await saveMapping(harness);
+  const bait = `${INSTALLATION_TOKEN}-bait-${PRIVATE_KEY_BODY}`;
+  const upstreamHeaders = {
+    'x-github-request-id': INSTALLATION_TOKEN,
+    'x-accepted-github-permissions': `issues=write; ${INSTALLATION_TOKEN}`,
+    'retry-after': INSTALLATION_TOKEN,
+    'x-custom-echo': bait
+  };
+
+  await withGitHubFetch(
+    {
+      extra: (_call, url) =>
+        url.pathname === '/repos/paperclipai/example-repo/issues'
+          ? new Response(
+              JSON.stringify({
+                message: `${bait} rate limit`,
+                documentation_url: `https://example.invalid/${bait}`,
+                errors: [{ resource: INSTALLATION_TOKEN, field: bait, code: INSTALLATION_TOKEN, message: bait }, { resource: 'free text bait', field: 'free text bait', code: 'free text bait', message: 'free text bait' }]
+              }),
+              { status: 500, headers: { 'content-type': 'application/json', ...upstreamHeaders } }
+            )
+          : undefined
+    },
+    async () => {
+      const result = (await harness.performAction('sync.runNow', { waitForCompletion: true, companyId: COMPANY_ID })) as { syncState: { status: string } };
+      assert.equal(result.syncState.status, 'error');
+      assertNoSecrets('sync result', result);
+      assert.ok(!JSON.stringify(result).includes('bait'));
+    }
+  );
+  assertNoSecrets('logs', harness.logs);
+  assert.ok(!JSON.stringify(harness.logs).includes('bait'));
 });
 
 test('an unscoped call fails closed when several companies have App config, never using a saved token', async () => {

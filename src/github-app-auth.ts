@@ -26,9 +26,13 @@ const GITHUB_APP_USER_AGENT = 'paperclip-github-plugin';
 
 /** An error whose message is safe to show to operators and write to logs. */
 export class GitHubAppAuthError extends Error {
-  constructor(message: string) {
+  /** Stable machine code (`mint_http_401`, `key_unresolved`, ...). Clients map codes to their own fixed text. */
+  readonly code: string;
+
+  constructor(message: string, code = 'unknown') {
     super(message);
     this.name = 'GitHubAppAuthError';
+    this.code = code;
   }
 }
 
@@ -93,7 +97,8 @@ export function signGitHubAppJwt(params: { appId: number; privateKeyPem: string;
   } catch {
     // The underlying error is dropped on purpose: it must never carry key material.
     throw new GitHubAppAuthError(
-      'The GitHub App private key could not be used to sign a token. Save a valid RSA private key in PEM format.'
+      'The GitHub App private key could not be used to sign a token. Save a valid RSA private key in PEM format.',
+      'sign_failed'
     );
   }
 }
@@ -196,6 +201,156 @@ export function scrubErrorCredentials(error: unknown, knownSecrets: readonly str
   scrubValue((error as { request?: unknown }).request, knownSecrets, 0, new WeakSet());
 }
 
+const SAFE_ERROR_KEYWORDS = [
+  'rate limit',
+  'resource not accessible',
+  'not accessible by',
+  'expected head sha',
+  'merge conflict',
+  'conflict',
+  'could not resolve to a pullrequest'
+] as const;
+// Each allow-listed header is validated against its own strict grammar, so a header cannot carry free text.
+const SAFE_HEADER_GRAMMAR: Record<string, RegExp> = {
+  'retry-after': /^\d{1,12}$/,
+  'x-ratelimit-remaining': /^\d{1,12}$/,
+  'x-ratelimit-reset': /^\d{1,12}$/,
+  'x-ratelimit-resource': /^[a-z_]{1,30}$/,
+  'x-github-request-id': /^[A-Za-z0-9:-]{1,64}$/,
+  'x-accepted-github-permissions': /^[a-z_]{1,40}=(?:read|write|admin)(?:[;,] ?[a-z_]{1,40}=(?:read|write|admin)){0,30}$/,
+  'x-accepted-oauth-scopes': /^[a-z_:]{1,40}(?:, ?[a-z_:]{1,40}){0,30}$/
+};
+const SAFE_NAME = /^[A-Za-z][A-Za-z0-9_]{0,29}$/;
+const SAFE_ERROR_CODES = new Set(['missing', 'missing_field', 'invalid', 'already_exists', 'unprocessable', 'custom']);
+const SAFE_REQUEST_ID = /^[A-Za-z0-9:-]{1,64}$/;
+const SAFE_REQUEST_PATH = /^[A-Za-z0-9/_.:-]{0,300}$/;
+
+/** An App-authenticated API failure rebuilt from validated fields only. The original error is never kept. */
+export class GitHubAppApiError extends Error {
+  readonly status: number;
+  readonly method: string;
+  readonly path: string;
+  readonly requestId?: string;
+  readonly response: { status: number; headers: Record<string, string>; data: { message: string; errors: Array<Record<string, string>> } };
+
+  constructor(fields: {
+    status: number;
+    method: string;
+    path: string;
+    requestId?: string;
+    headers: Record<string, string>;
+    message: string;
+    errors: Array<Record<string, string>>;
+  }) {
+    super(fields.message);
+    this.name = 'GitHubAppApiError';
+    this.status = fields.status;
+    this.method = fields.method;
+    this.path = fields.path;
+    if (fields.requestId) {
+      this.requestId = fields.requestId;
+    }
+    this.response = {
+      status: fields.status,
+      headers: fields.headers,
+      data: { message: fields.message, errors: fields.errors }
+    };
+  }
+}
+
+function isCredentialLike(text: string, knownSecrets: readonly string[]): boolean {
+  return redactCredentials(text, knownSecrets) !== text;
+}
+
+function readHeaders(raw: unknown, knownSecrets: readonly string[]): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!raw || typeof raw !== 'object') {
+    return out;
+  }
+  const entries: Array<[string, unknown]> =
+    typeof Headers !== 'undefined' && raw instanceof Headers
+      ? [...raw.entries()]
+      : Object.entries(raw as Record<string, unknown>);
+  for (const [name, value] of entries) {
+    const key = name.toLowerCase();
+    const grammar = SAFE_HEADER_GRAMMAR[key];
+    if (grammar && (typeof value === 'string' || typeof value === 'number')) {
+      const text = String(value).trim();
+      if (grammar.test(text) && !isCredentialLike(text, knownSecrets)) {
+        out[key] = text;
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * Builds the error thrown to callers for a failed API request made with an installation token. Only
+ * a validated status, method, path, request id, allow-listed headers and fixed phrases derived from
+ * a fixed keyword list are copied. Free text from the upstream error (message, body, stack, request)
+ * is only ever inspected, never forwarded.
+ */
+export function buildSafeGitHubApiError(
+  error: unknown,
+  request: { method: unknown; path: unknown },
+  knownSecrets: readonly string[] = []
+): GitHubAppApiError {
+  const source = (error && typeof error === 'object' ? error : {}) as Record<string, unknown>;
+  const response = (source.response && typeof source.response === 'object' ? source.response : {}) as Record<string, unknown>;
+  const rawStatus = typeof source.status === 'number' ? source.status : response.status;
+  const status = typeof rawStatus === 'number' && Number.isInteger(rawStatus) && rawStatus >= 100 && rawStatus <= 599 ? rawStatus : 0;
+  const method = typeof request.method === 'string' && /^[A-Z]{3,7}$/.test(request.method) ? request.method : 'UNKNOWN';
+  const path = typeof request.path === 'string' && SAFE_REQUEST_PATH.test(request.path) && !isCredentialLike(request.path, knownSecrets) ? request.path : '[redacted-path]';
+  const headers = readHeaders(response.headers, knownSecrets);
+
+  let inspected = '';
+  try {
+    inspected = [
+      typeof source.message === 'string' ? source.message : '',
+      response.data && typeof response.data === 'object' && typeof (response.data as { message?: unknown }).message === 'string'
+        ? (response.data as { message: string }).message
+        : ''
+    ].join(' ').toLowerCase();
+  } catch {
+    inspected = '';
+  }
+  const phrases = SAFE_ERROR_KEYWORDS.filter((keyword) => inspected.includes(keyword));
+
+  const errors: Array<Record<string, string>> = [];
+  const rawErrors = response.data && typeof response.data === 'object' ? (response.data as { errors?: unknown }).errors : undefined;
+  if (Array.isArray(rawErrors)) {
+    for (const entry of rawErrors.slice(0, 10)) {
+      if (!entry || typeof entry !== 'object') {
+        continue;
+      }
+      const safe: Record<string, string> = {};
+      for (const key of ['resource', 'field', 'code'] as const) {
+        const value = (entry as Record<string, unknown>)[key];
+        if (typeof value !== 'string' || isCredentialLike(value, knownSecrets)) {
+          continue;
+        }
+        if (key === 'code' ? SAFE_ERROR_CODES.has(value) : SAFE_NAME.test(value)) {
+          safe[key] = value;
+        }
+      }
+      if (Object.keys(safe).length > 0) {
+        errors.push(safe);
+      }
+    }
+  }
+
+  const requestIdCandidate = headers['x-github-request-id'];
+  return new GitHubAppApiError({
+    status,
+    method,
+    path,
+    ...(requestIdCandidate && SAFE_REQUEST_ID.test(requestIdCandidate) ? { requestId: requestIdCandidate } : {}),
+    headers,
+    message: `GitHub API request failed (HTTP ${status || 'unknown'}).${phrases.length > 0 ? ` ${phrases.join('; ')}.` : ''}`,
+    errors
+  });
+}
+
 export function clearGitHubAppAuthCaches(): void {
   cacheGeneration += 1;
   // liveInstallationTokens is kept on purpose: clients built from a token minted before the clear still need scrubbing.
@@ -213,7 +368,8 @@ async function githubAppRequest(
   jwt: string,
   method: 'GET' | 'POST',
   path: string,
-  failureMessage: string
+  failureMessage: string,
+  kind: 'mint' | 'identity'
 ): Promise<Record<string, unknown>> {
   let response: Response;
   try {
@@ -228,12 +384,13 @@ async function githubAppRequest(
       signal: AbortSignal.timeout(GITHUB_APP_REQUEST_TIMEOUT_MS)
     });
   } catch {
-    throw new GitHubAppAuthError(`${failureMessage} GitHub could not be reached.`);
+    throw new GitHubAppAuthError(`${failureMessage} GitHub could not be reached.`, `${kind}_unreachable`);
   }
 
   if (!response.ok) {
     throw new GitHubAppAuthError(
-      `${failureMessage} GitHub answered HTTP ${response.status}. Check the App id, installation id and private key.`
+      `${failureMessage} GitHub answered HTTP ${response.status}. Check the App id, installation id and private key.`,
+      `${kind}_http_${Number.isInteger(response.status) && response.status >= 100 && response.status <= 599 ? response.status : 0}`
     );
   }
 
@@ -241,10 +398,10 @@ async function githubAppRequest(
   try {
     body = await response.json();
   } catch {
-    throw new GitHubAppAuthError(`${failureMessage} GitHub returned an unreadable response.`);
+    throw new GitHubAppAuthError(`${failureMessage} GitHub returned an unreadable response.`, `${kind}_unexpected`);
   }
   if (!body || typeof body !== 'object' || Array.isArray(body)) {
-    throw new GitHubAppAuthError(`${failureMessage} GitHub returned an unexpected response.`);
+    throw new GitHubAppAuthError(`${failureMessage} GitHub returned an unexpected response.`, `${kind}_unexpected`);
   }
   return body as Record<string, unknown>;
 }
@@ -259,12 +416,13 @@ async function mintInstallationToken(
     jwt,
     'POST',
     `/app/installations/${binding.installationId}/access_tokens`,
-    'GitHub App installation token request failed.'
+    'GitHub App installation token request failed.',
+    'mint'
   );
   const token = typeof body.token === 'string' ? body.token.trim() : '';
   const expiresAtMs = typeof body.expires_at === 'string' ? Date.parse(body.expires_at) : Number.NaN;
   if (!token || Number.isNaN(expiresAtMs)) {
-    throw new GitHubAppAuthError('GitHub App installation token request failed. GitHub returned an unexpected response.');
+    throw new GitHubAppAuthError('GitHub App installation token request failed. GitHub returned an unexpected response.', 'mint_unexpected');
   }
   return { token, expiresAtMs };
 }
@@ -337,10 +495,10 @@ export async function getGitHubAppBotLogin(params: {
   if (params.useCache === false) {
     const privateKeyPem = await params.getPrivateKey();
     const jwt = signGitHubAppJwt({ appId: params.binding.appId, privateKeyPem, nowMs: params.nowMs });
-    const body = await githubAppRequest(jwt, 'GET', '/app', 'GitHub App identity lookup failed.');
+    const body = await githubAppRequest(jwt, 'GET', '/app', 'GitHub App identity lookup failed.', 'identity');
     const slug = typeof body.slug === 'string' ? body.slug.trim() : '';
     if (!slug) {
-      throw new GitHubAppAuthError('GitHub App identity lookup failed. GitHub did not return the App slug.');
+      throw new GitHubAppAuthError('GitHub App identity lookup failed. GitHub did not return the App slug.', 'identity_no_slug');
     }
     return `${slug}[bot]`;
   }
@@ -358,10 +516,10 @@ export async function getGitHubAppBotLogin(params: {
   const load = (async () => {
     const privateKeyPem = await params.getPrivateKey();
     const jwt = signGitHubAppJwt({ appId: params.binding.appId, privateKeyPem, nowMs: params.nowMs });
-    const body = await githubAppRequest(jwt, 'GET', '/app', 'GitHub App identity lookup failed.');
+    const body = await githubAppRequest(jwt, 'GET', '/app', 'GitHub App identity lookup failed.', 'identity');
     const slug = typeof body.slug === 'string' ? body.slug.trim() : '';
     if (!slug) {
-      throw new GitHubAppAuthError('GitHub App identity lookup failed. GitHub did not return the App slug.');
+      throw new GitHubAppAuthError('GitHub App identity lookup failed. GitHub did not return the App slug.', 'identity_no_slug');
     }
     if (slugGeneration === cacheGeneration) {
       appSlugCache.set(params.cacheKey, slug);

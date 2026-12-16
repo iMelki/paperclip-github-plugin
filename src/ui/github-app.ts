@@ -3,28 +3,46 @@ import type { GitHubSyncPluginConfig, GitHubSyncPluginConfigPatch } from './plug
 
 /** An error whose message is fixed text written in this plugin, never host or upstream response text. */
 export class GitHubAppSaveError extends Error {
-  constructor(message: string) {
+  readonly code: string;
+
+  constructor(message: string, code = 'save_failed') {
     super(message);
     this.name = 'GitHubAppSaveError';
+    this.code = code;
   }
 }
 
-const SAFE_WORKER_MESSAGE_PREFIXES = [
-  'GitHub App installation token request failed.',
-  'GitHub App identity lookup failed.',
-  'Unable to resolve the configured GitHub App private key secret.',
-  'The configured GitHub App private key secret resolved to no value.',
-  'The GitHub App private key could not be used to sign a token.',
-  'GitHub App authentication is'
-];
+const VALIDATION_ERROR_MESSAGES: Record<string, string> = {
+  incomplete_config: 'GitHub App authentication is only partly configured or invalid.',
+  ambiguous_scope: 'GitHub App authentication needs a company scope. Open this company and try again.',
+  key_unresolved: 'Paperclip could not read the saved GitHub App private key secret. Save the private key again.',
+  key_empty: 'The saved GitHub App private key secret is empty. Save the private key again.',
+  sign_failed: 'The private key could not be used to sign a token. Paste a valid RSA private key in PEM format.',
+  mint_unreachable: 'GitHub could not be reached to create an installation token.',
+  mint_unexpected: 'GitHub returned an unexpected answer when creating an installation token.',
+  identity_unreachable: 'GitHub could not be reached to read the App identity.',
+  identity_unexpected: 'GitHub returned an unexpected answer when reading the App identity.',
+  identity_no_slug: 'GitHub did not return the App name.',
+  unknown: 'GitHub App validation failed. Check the App id, installation id and private key.'
+};
 
-/** Worker validation errors are fixed text; anything else is replaced so host text never reaches a toast. */
+/**
+ * Maps an explicit worker error code to fixed client text. Only the code is read from the error:
+ * no part of its message is ever shown, so server text cannot reach the operator or a toast.
+ */
 export function toSafeGitHubAppValidationError(error: unknown): GitHubAppSaveError {
   const message = error instanceof Error ? error.message : '';
-  if (message.length <= 400 && SAFE_WORKER_MESSAGE_PREFIXES.some((prefix) => message.startsWith(prefix))) {
-    return new GitHubAppSaveError(message);
+  const match = /^github_app_error:([a-z0-9_]{1,40})$/u.exec(message.trim());
+  const code = match?.[1] ?? 'unknown';
+  const http = /^(mint|identity)_http_(\d{3})$/u.exec(code);
+  if (http) {
+    const what = http[1] === 'mint' ? 'creating an installation token' : 'reading the App identity';
+    return new GitHubAppSaveError(
+      `GitHub answered HTTP ${http[2]} when ${what}. Check the App id, installation id and private key.`,
+      code
+    );
   }
-  return new GitHubAppSaveError('GitHub App validation failed. Check the App id, installation id and private key.');
+  return new GitHubAppSaveError(VALIDATION_ERROR_MESSAGES[code] ?? VALIDATION_ERROR_MESSAGES.unknown!, code);
 }
 
 export interface GitHubAppFormInput {
@@ -115,18 +133,48 @@ export async function stageValidateAndPromoteGitHubAppBinding(input: {
   } catch (error) {
     throw error instanceof GitHubAppSaveError
       ? error
-      : new GitHubAppSaveError('Paperclip could not save the GitHub App settings. The previous settings were kept.');
+      : new GitHubAppSaveError(UNVERIFIED_MESSAGE, 'unverified');
   }
   return { candidate, validation };
 }
 
 type AppConfigView = Pick<GitHubSyncPluginConfig, 'githubAppBindings' | 'githubAppPrivateKeyRefs'>;
 
+interface CompanyAppState {
+  appId?: number;
+  installationId?: number;
+  secretId?: string;
+}
+
+function readCompanyAppState(config: AppConfigView, companyId: string): CompanyAppState {
+  const binding = config.githubAppBindings?.[companyId];
+  const keyRef = config.githubAppPrivateKeyRefs?.[companyId];
+  return {
+    ...(binding ? { appId: binding.appId, installationId: binding.installationId } : {}),
+    ...(keyRef ? { secretId: keyRef.secretId } : {})
+  };
+}
+
+function sameBinding(left: CompanyAppState, right: CompanyAppState): boolean {
+  return left.appId === right.appId && left.installationId === right.installationId;
+}
+
+function sameKeyRef(left: CompanyAppState, right: CompanyAppState): boolean {
+  return left.secretId === right.secretId;
+}
+
+const UNVERIFIED_MESSAGE =
+  'Paperclip could not confirm what is saved for the GitHub App, so its state is unverified. Open settings and check the GitHub App before syncing.';
+
 /**
- * Writes the App ids and key ref in one config write (no secret-ref-stripping fallback), then reads
- * the saved config back and checks the exact active ids and key ref. If the host refused or did not
- * keep exactly what was written, the previous values for this company are restored and success is
- * never reported.
+ * Writes the App ids and key ref in one config write (no secret-ref-stripping fallback) and reads
+ * the saved config back. Success needs the exact ids and key ref to read back.
+ *
+ * On any other outcome the function only claims what a readback proved: the previous settings are
+ * "kept" or "rolled back" only when a readback shows the previous binding active; a restore is only
+ * attempted when the current config is still what this write (or the previous config) produced, so a
+ * newer update by someone else is never overwritten with a stale snapshot; everything else is
+ * reported as unverified.
  */
 export async function promoteGitHubAppBindingWithReadback(input: {
   companyId: string;
@@ -137,52 +185,78 @@ export async function promoteGitHubAppBindingWithReadback(input: {
   patch: (patch: GitHubSyncPluginConfigPatch) => Promise<void>;
 }): Promise<void> {
   const { companyId } = input;
-  let previous: AppConfigView;
-  try {
-    previous = await input.readConfig();
-  } catch {
-    throw new GitHubAppSaveError('Paperclip could not read the saved plugin settings. The previous settings were kept.');
-  }
-  const previousBinding = previous.githubAppBindings?.[companyId] ?? null;
-  const previousKeyRef = previous.githubAppPrivateKeyRefs?.[companyId] ?? null;
-
-  const restore = async () => {
+  const wanted: CompanyAppState = { appId: input.appId, installationId: input.installationId, secretId: input.secretId };
+  const read = async (): Promise<CompanyAppState | null> => {
     try {
-      await input.patch({
-        githubAppBindings: { [companyId]: previousBinding },
-        githubAppPrivateKeyRefs: { [companyId]: previousKeyRef }
-      });
+      return readCompanyAppState(await input.readConfig(), companyId);
     } catch {
-      // Best effort: the caller reports the failure either way.
+      return null;
     }
   };
 
+  const previous = await read();
+  if (!previous) {
+    throw new GitHubAppSaveError(UNVERIFIED_MESSAGE, 'unverified');
+  }
+  const isWanted = (state: CompanyAppState) => sameBinding(state, wanted) && sameKeyRef(state, wanted);
+  const isPrevious = (state: CompanyAppState) => sameBinding(state, previous) && sameKeyRef(state, previous);
+
+  let writeFailed = false;
   try {
     await input.patch({
       githubAppBindings: { [companyId]: { appId: input.appId, installationId: input.installationId } },
       githubAppPrivateKeyRefs: { [companyId]: { type: 'secret_ref', secretId: input.secretId } }
     });
   } catch {
-    throw new GitHubAppSaveError('Paperclip could not save the GitHub App settings. The previous settings were kept.');
+    writeFailed = true;
   }
 
-  let saved: AppConfigView;
+  const current = await read();
+  if (!current) {
+    throw new GitHubAppSaveError(UNVERIFIED_MESSAGE, 'unverified');
+  }
+  if (isWanted(current)) {
+    return;
+  }
+  if (writeFailed && isPrevious(current)) {
+    throw new GitHubAppSaveError(
+      'Paperclip could not save the GitHub App settings. A readback shows the previous settings are unchanged.',
+      'not_saved_verified'
+    );
+  }
+
+  // Restore only when each field is still the previous value or the value this write set. Anything
+  // else was changed by someone else since: leave it alone.
+  const ours = (field: 'binding' | 'key') => {
+    const compare = field === 'binding' ? sameBinding : sameKeyRef;
+    return compare(current, previous) || compare(current, wanted);
+  };
+  if (!ours('binding') || !ours('key')) {
+    throw new GitHubAppSaveError(UNVERIFIED_MESSAGE, 'unverified');
+  }
+
   try {
-    saved = await input.readConfig();
+    await input.patch({
+      githubAppBindings: {
+        [companyId]: previous.appId !== undefined && previous.installationId !== undefined
+          ? { appId: previous.appId, installationId: previous.installationId }
+          : null
+      },
+      githubAppPrivateKeyRefs: {
+        [companyId]: previous.secretId !== undefined ? { type: 'secret_ref', secretId: previous.secretId } : null
+      }
+    });
   } catch {
-    await restore();
-    throw new GitHubAppSaveError('Paperclip could not confirm the saved GitHub App settings, so they were rolled back.');
+    // The readback below decides what can be claimed.
   }
-  const savedBinding = saved.githubAppBindings?.[companyId];
-  const savedKeyRef = saved.githubAppPrivateKeyRefs?.[companyId];
-  const confirmed =
-    savedBinding?.appId === input.appId
-    && savedBinding?.installationId === input.installationId
-    && savedKeyRef?.secretId === input.secretId;
-  if (!confirmed) {
-    await restore();
-    throw new GitHubAppSaveError('Paperclip did not keep the GitHub App settings exactly as saved, so they were rolled back.');
+  const restored = await read();
+  if (restored && isPrevious(restored)) {
+    throw new GitHubAppSaveError(
+      'Paperclip did not keep the GitHub App settings as saved. A readback shows the previous settings were restored.',
+      'rolled_back_verified'
+    );
   }
+  throw new GitHubAppSaveError(UNVERIFIED_MESSAGE, 'unverified');
 }
 
 /**
@@ -214,4 +288,20 @@ export function describeTokenSaved(input: { login: string; appAuthActive: boolea
         tone: 'success'
       }
     : { title: `Authenticated as ${input.login}`, body: 'Token saved.', tone: 'success' };
+}
+
+/**
+ * Binds the staged key as a candidate ref. The write must never use the secret-ref-stripping
+ * compatibility retry: on a host that refuses secret refs that retry would drop the company's
+ * existing working token and board refs before validation has even run.
+ */
+export async function bindGitHubAppKeyCandidate(input: {
+  companyId: string;
+  secretId: string;
+  patch: (patch: GitHubSyncPluginConfigPatch, options: { allowSecretRefStripFallback: false }) => Promise<void>;
+}): Promise<void> {
+  await input.patch(
+    { githubAppPrivateKeyCandidateRefs: { [input.companyId]: { type: 'secret_ref', secretId: input.secretId } } },
+    { allowSecretRefStripFallback: false }
+  );
 }

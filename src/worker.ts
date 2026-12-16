@@ -31,8 +31,8 @@ import {
   normalizeGitHubAppBindings,
   type GitHubAppBinding,
   type GitHubAppBindings,
-  redactCredentials,
-  scrubErrorCredentials
+  buildSafeGitHubApiError,
+  redactCredentials
 } from './github-app-auth.ts';
 import {
   publishLocalBranchForPullRequest,
@@ -655,6 +655,8 @@ interface GitHubSyncConfig {
   githubAppPrivateKeyRefs?: GitHubTokenRefs;
   /** Companies whose stored config mentions an App binding or key ref, valid or not. */
   githubAppPresentCompanyIds?: string[];
+  /** A stored App map exists but is not an object (corrupted): never read as "no App". */
+  githubAppConfigMalformed?: boolean;
   githubTokenRefs?: GitHubTokenRefs;
   githubTokenRef?: string;
   paperclipBoardApiTokenRefs?: PaperclipBoardApiTokenRefs;
@@ -2688,19 +2690,23 @@ function createGitHubOctokit(
       try {
         return await request(options);
       } catch (error) {
-        scrubErrorCredentials(error, [token]);
+        // Never rethrow the upstream error object: rebuild it from validated fields only.
+        const safeError = buildSafeGitHubApiError(error, {
+          method: requestOptions.method,
+          path: String(getGitHubOctokitRequestPath(requestOptions.url, options.baseUrl) ?? '').split('?')[0]
+        }, [token]);
         if (context.logFailures !== false) {
           ctx.logger.warn('GitHub API request failed.', {
             ...buildGitHubOctokitLogMetadata(context),
-            method: requestOptions.method,
-            path: getGitHubOctokitRequestPath(requestOptions.url, options.baseUrl),
-            status: getErrorStatus(error) ?? null,
-            requestId: getGitHubRequestId(error) ?? null,
+            method: safeError.method,
+            path: safeError.path,
+            status: safeError.status || null,
+            requestId: safeError.requestId ?? null,
             durationMs: Date.now() - start,
             authKind: 'github_app'
           });
         }
-        throw error;
+        throw safeError;
       }
     });
     return octokit;
@@ -5763,6 +5769,7 @@ function normalizeConfig(value: unknown): GitHubSyncConfig {
   const githubAppBindings = normalizeGitHubAppBindings(record.githubAppBindings);
   const githubAppPrivateKeyRefs = normalizeGitHubAppPrivateKeyRefs(record.githubAppPrivateKeyRefs);
   const githubAppPresentCompanyIds = collectGitHubAppPresentCompanyIds(record.githubAppBindings, record.githubAppPrivateKeyRefs);
+  const githubAppConfigMalformed = hasMalformedGitHubAppMap(record, ['githubAppBindings', 'githubAppPrivateKeyRefs']);
   const paperclipBoardApiTokenRefs = normalizePaperclipBoardApiTokenRefs(record.paperclipBoardApiTokenRefs);
   const paperclipApiBaseUrl = normalizePaperclipApiBaseUrl(record.paperclipApiBaseUrl);
 
@@ -5770,6 +5777,7 @@ function normalizeConfig(value: unknown): GitHubSyncConfig {
     ...(githubAppBindings ? { githubAppBindings } : {}),
     ...(githubAppPrivateKeyRefs ? { githubAppPrivateKeyRefs } : {}),
     ...(githubAppPresentCompanyIds.length > 0 ? { githubAppPresentCompanyIds } : {}),
+    ...(githubAppConfigMalformed ? { githubAppConfigMalformed } : {}),
     ...(githubTokenRefs ? { githubTokenRefs } : {}),
     ...(githubTokenRef ? { githubTokenRef } : {}),
     ...(paperclipBoardApiTokenRefs ? { paperclipBoardApiTokenRefs } : {}),
@@ -5798,6 +5806,16 @@ function normalizeGitHubAppPrivateKeyRefs(value: unknown): GitHubTokenRefs | und
  * Normalization drops malformed App entries, so remember which companies had ANY App entry. A company
  * in this list must never fall back to a saved token, even when its entry did not survive normalization.
  */
+function hasMalformedGitHubAppMap(record: Record<string, unknown>, keys: readonly string[]): boolean {
+  return keys.some((key) => {
+    if (!(key in record) || record[key] === undefined) {
+      return false;
+    }
+    const value = record[key];
+    return !value || typeof value !== 'object' || Array.isArray(value);
+  });
+}
+
 function collectGitHubAppPresentCompanyIds(...maps: unknown[]): string[] {
   const ids = new Set<string>();
   for (const map of maps) {
@@ -5806,7 +5824,8 @@ function collectGitHubAppPresentCompanyIds(...maps: unknown[]): string[] {
     }
     for (const [companyId, entry] of Object.entries(map as Record<string, unknown>)) {
       const normalizedCompanyId = normalizeCompanyId(companyId);
-      if (normalizedCompanyId && entry !== undefined && entry !== null) {
+      // A stored null is a corrupted entry, not a removal: removals are patches and never stored.
+      if (normalizedCompanyId && entry !== undefined) {
         ids.add(normalizedCompanyId);
       }
     }
@@ -16928,7 +16947,7 @@ interface ConfiguredGitHubAppSource {
 const GITHUB_APP_INCOMPLETE_MESSAGE =
   'GitHub App authentication is only partly configured or invalid. Save the App id, installation id and private key together, or remove the App binding to use the saved token.';
 const GITHUB_APP_AMBIGUOUS_MESSAGE =
-  'GitHub App authentication is configured for a company, but this action has no company scope. Run it from a company so the right credentials are used.';
+  'GitHub App authentication is configured, but this run has no company scope, so no credential can be chosen for it. Run it from a company so that company\'s own credentials are used.';
 
 function listGitHubAppConfiguredCompanyIds(
   config: Pick<GitHubSyncConfig, 'githubAppBindings' | 'githubAppPrivateKeyRefs' | 'githubAppPresentCompanyIds'> | null | undefined
@@ -16949,31 +16968,32 @@ function listGitHubAppConfiguredCompanyIds(
  * complete binding is used, or the call is refused: it never falls through to a saved token.
  */
 function getConfiguredGitHubAppSource(
-  config: Pick<GitHubSyncConfig, 'githubAppBindings' | 'githubAppPrivateKeyRefs' | 'githubAppPresentCompanyIds'> | null | undefined,
+  config: Pick<GitHubSyncConfig, 'githubAppBindings' | 'githubAppPrivateKeyRefs' | 'githubAppPresentCompanyIds' | 'githubAppConfigMalformed'> | null | undefined,
   companyId?: string
 ): ConfiguredGitHubAppSource | undefined {
+  if (config?.githubAppConfigMalformed) {
+    throw new GitHubAppAuthError(GITHUB_APP_INCOMPLETE_MESSAGE, 'incomplete_config');
+  }
   const normalizedCompanyId = normalizeCompanyId(companyId);
   const configuredCompanyIds = listGitHubAppConfiguredCompanyIds(config);
   if (configuredCompanyIds.length === 0) {
     return undefined;
   }
 
-  let targetCompanyId: string;
-  if (normalizedCompanyId) {
-    if (!configuredCompanyIds.includes(normalizedCompanyId)) {
-      return undefined;
-    }
-    targetCompanyId = normalizedCompanyId;
-  } else if (configuredCompanyIds.length === 1) {
-    targetCompanyId = configuredCompanyIds[0] as string;
-  } else {
-    throw new GitHubAppAuthError(GITHUB_APP_AMBIGUOUS_MESSAGE);
+  if (!normalizedCompanyId) {
+    // An unscoped run may select mappings of several companies, so no company's App can be chosen
+    // for it and a saved token must not be used instead. Company-scoped runs are unaffected.
+    throw new GitHubAppAuthError(GITHUB_APP_AMBIGUOUS_MESSAGE, 'ambiguous_scope');
   }
+  if (!configuredCompanyIds.includes(normalizedCompanyId)) {
+    return undefined;
+  }
+  const targetCompanyId = normalizedCompanyId;
 
   const binding = config?.githubAppBindings?.[targetCompanyId];
   const secretRef = normalizeSecretRef(config?.githubAppPrivateKeyRefs?.[targetCompanyId]);
   if (!binding || !secretRef) {
-    throw new GitHubAppAuthError(GITHUB_APP_INCOMPLETE_MESSAGE);
+    throw new GitHubAppAuthError(GITHUB_APP_INCOMPLETE_MESSAGE, 'incomplete_config');
   }
 
   return {
@@ -16997,12 +17017,14 @@ function createGitHubAppPrivateKeyReader(
       privateKey = (await resolvePluginSecret(ctx, secretRef, { companyId, configPath })).trim();
     } catch {
       throw new GitHubAppAuthError(
-        'Unable to resolve the configured GitHub App private key secret. Save the GitHub App private key again before retrying.'
+        'Unable to resolve the configured GitHub App private key secret. Save the GitHub App private key again before retrying.',
+        'key_unresolved'
       );
     }
     if (!privateKey) {
       throw new GitHubAppAuthError(
-        'The configured GitHub App private key secret resolved to no value. Save the GitHub App private key again before retrying.'
+        'The configured GitHub App private key secret resolved to no value. Save the GitHub App private key again before retrying.',
+        'key_empty'
       );
     }
     return privateKey;
@@ -17041,7 +17063,7 @@ function hasConfiguredGithubToken(
 
   const scopedCompanyId = normalizeCompanyId(companyId);
   const appCompanyIds = listGitHubAppConfiguredCompanyIds(config);
-  if (scopedCompanyId ? appCompanyIds.includes(scopedCompanyId) : appCompanyIds.length > 0) {
+  if (config.githubAppConfigMalformed || (scopedCompanyId ? appCompanyIds.includes(scopedCompanyId) : appCompanyIds.length > 0)) {
     return true;
   }
 
@@ -26317,14 +26339,19 @@ const plugin = definePlugin({
         throw new Error('A company id, GitHub App id, installation id and private key secret ref are required to validate the GitHub App.');
       }
       const secretRef = (candidateRef ?? savedRef) as string;
-      return validateGitHubAppBinding(ctx, {
-        companyId,
-        binding,
-        secretRef,
-        configPath: candidateRef
-          ? getGitHubAppPrivateKeyCandidateRefConfigPath(companyId)
-          : getGitHubAppPrivateKeyRefConfigPath(companyId)
-      });
+      try {
+        return await validateGitHubAppBinding(ctx, {
+          companyId,
+          binding,
+          secretRef,
+          configPath: candidateRef
+            ? getGitHubAppPrivateKeyCandidateRefConfigPath(companyId)
+            : getGitHubAppPrivateKeyRefConfigPath(companyId)
+        });
+      } catch (error) {
+        // Clients get an explicit code only; they map it to their own fixed text.
+        throw new Error(`github_app_error:${error instanceof GitHubAppAuthError ? error.code : 'unknown'}`);
+      }
     });
 
     ctx.actions.register('settings.ensureGitHubTokenAvailable', async (input, actionContext) => {

@@ -4,6 +4,7 @@ import { strict as assert } from 'node:assert';
 import test from 'node:test';
 
 import {
+  bindGitHubAppKeyCandidate,
   buildTokenSaveRegistration,
   describeTokenSaved,
   GitHubAppSaveError,
@@ -123,10 +124,28 @@ test('host response text never reaches the error at the secret-write boundary', 
     });
   }
 
+  // Only an explicit, anchored worker code is mapped; the rest of any message is never shown.
   await assert.rejects(
-    stage({ validateCandidate: async () => { throw new Error('GitHub App installation token request failed. GitHub answered HTTP 401.'); } }),
-    /GitHub answered HTTP 401/
+    stage({ validateCandidate: async () => { throw new Error('github_app_error:mint_http_401'); } }),
+    (error: unknown) => {
+      assert.ok(error instanceof GitHubAppSaveError);
+      assert.match(error.message, /HTTP 401/);
+      return true;
+    }
   );
+  for (const forged of [
+    'GitHub App installation token request failed. GitHub answered HTTP 401. host said: secret -----BEGIN PRIVATE KEY-----',
+    'Action failed: github_app_error:mint_http_401 host said: secret',
+    'github_app_error:' + 'x'.repeat(80),
+    'Unable to resolve the configured GitHub App private key secret. host said: secret'
+  ]) {
+    await assert.rejects(stage({ validateCandidate: async () => { throw new Error(forged); } }), (error: unknown) => {
+      assert.ok(error instanceof GitHubAppSaveError);
+      assert.ok(!error.message.includes('host said') && !error.message.includes('secret') && !error.message.includes('PRIVATE KEY'), error.message);
+      assert.match(error.message, /validation failed/);
+      return true;
+    });
+  }
 });
 
 type SavedConfig = {
@@ -183,6 +202,7 @@ test('a host refusal keeps the previous working App config', async () => {
     (error: unknown) => {
       assert.ok(error instanceof GitHubAppSaveError);
       assert.ok(!error.message.includes('host said'));
+      assert.equal(error.code, 'not_saved_verified', 'kept is claimed only because a readback shows it');
       return true;
     }
   );
@@ -193,14 +213,14 @@ test('a host that keeps the ids but drops the key ref is rolled back and never r
   const store = createConfigStore(PREVIOUS, 'drops-key-ref');
   await assert.rejects(
     promoteGitHubAppBindingWithReadback({ ...PROMOTE, readConfig: store.readConfig, patch: store.patch as never }),
-    /rolled back/
+    /readback shows the previous settings were restored/
   );
   assert.deepEqual(store.state, PREVIOUS, 'previous binding and key ref restored');
 
   const first = createConfigStore({}, 'drops-key-ref');
   await assert.rejects(
     promoteGitHubAppBindingWithReadback({ ...PROMOTE, readConfig: first.readConfig, patch: first.patch as never }),
-    /rolled back/
+    /readback shows the previous settings were restored/
   );
   assert.deepEqual(first.state.githubAppBindings, {}, 'a first-time setup leaves no half-saved ids behind');
 });
@@ -216,4 +236,142 @@ test('saving a token while the App is active keeps the bot identity', () => {
   );
   assert.match(describeTokenSaved({ login: 'pat-owner', appAuthActive: true }).body, /App authentication stays active/);
   assert.ok(!describeTokenSaved({ login: 'pat-owner', appAuthActive: true }).title.includes('pat-owner'));
+});
+
+function scriptedHost(initial: SavedConfig) {
+  const log: string[] = [];
+  let state: SavedConfig = structuredClone(initial);
+  return {
+    log,
+    get state() { return state; },
+    set state(value: SavedConfig) { state = value; },
+    reads: 0,
+    failReadsFrom: Infinity,
+    patchBehavior: (patch: Record<string, Record<string, unknown>>, call: number): 'apply' | 'throw' | 'apply-then-throw' | 'ignore' => 'apply',
+    makeDeps() {
+      const self = this;
+      let patchCalls = 0;
+      return {
+        readConfig: async () => {
+          self.reads += 1;
+          if (self.reads >= self.failReadsFrom) throw new Error(HOST_TEXT);
+          return structuredClone(state);
+        },
+        patch: async (patch: Record<string, Record<string, unknown>>) => {
+          patchCalls += 1;
+          log.push(`patch${patchCalls}`);
+          const behavior = self.patchBehavior(patch, patchCalls);
+          if (behavior === 'throw') throw new Error(HOST_TEXT);
+          if (behavior !== 'ignore') {
+            const next = structuredClone(state) as Record<string, Record<string, unknown>>;
+            for (const key of ['githubAppBindings', 'githubAppPrivateKeyRefs']) {
+              next[key] = { ...(next[key] ?? {}) };
+              for (const [companyId, value] of Object.entries(patch[key] ?? {})) {
+                if (value === null) delete next[key]![companyId];
+                else next[key]![companyId] = value as never;
+              }
+            }
+            state = next as SavedConfig;
+          }
+          if (behavior === 'apply-then-throw') throw new Error(HOST_TEXT);
+        }
+      };
+    }
+  };
+}
+
+const NEWER: SavedConfig = {
+  githubAppBindings: { 'company-1': { appId: 99, installationId: 100 } },
+  githubAppPrivateKeyRefs: { 'company-1': { type: 'secret_ref', secretId: 'newer-secret' } }
+};
+
+test('a failed restore is reported as unverified, never as rolled back', async () => {
+  const host = scriptedHost(PREVIOUS);
+  host.patchBehavior = (_patch, call) => (call === 1 ? 'apply-then-throw' : 'throw');
+  // Make the written state partial so a restore is attempted: previous binding kept, key ref replaced by ours.
+  const deps = host.makeDeps();
+  const originalPatch = deps.patch;
+  deps.patch = async (patch) => {
+    try { await originalPatch(patch); } catch (error) {
+      if (host.log.length === 1) {
+        host.state = { githubAppBindings: PREVIOUS.githubAppBindings, githubAppPrivateKeyRefs: { 'company-1': { type: 'secret_ref', secretId: PROMOTE.secretId } } };
+      }
+      throw error;
+    }
+  };
+  await assert.rejects(promoteGitHubAppBindingWithReadback({ ...PROMOTE, ...(deps as object) } as never), (error: unknown) => {
+    assert.ok(error instanceof GitHubAppSaveError);
+    assert.equal(error.code, 'unverified');
+    assert.ok(!/rolled back|restored|kept|unchanged/.test(error.message), error.message);
+    return true;
+  });
+  assert.deepEqual(host.log, ['patch1', 'patch2'], 'a restore was attempted and failed');
+});
+
+test('a write that errors but committed exactly what was wanted is confirmed by readback', async () => {
+  const host = scriptedHost(PREVIOUS);
+  host.patchBehavior = () => 'apply-then-throw';
+  await promoteGitHubAppBindingWithReadback({ ...PROMOTE, ...(host.makeDeps() as object) } as never);
+  assert.equal(host.state.githubAppPrivateKeyRefs?.['company-1']?.secretId, 'new-secret');
+});
+
+test('a write error never claims the old settings were kept when the readback cannot confirm it', async () => {
+  const host = scriptedHost(PREVIOUS);
+  host.patchBehavior = () => 'throw';
+  host.failReadsFrom = 2;
+  await assert.rejects(promoteGitHubAppBindingWithReadback({ ...PROMOTE, ...(host.makeDeps() as object) } as never), (error: unknown) => {
+    assert.ok(error instanceof GitHubAppSaveError);
+    assert.equal(error.code, 'unverified');
+    assert.ok(!/kept|unchanged|restored/.test(error.message), error.message);
+    return true;
+  });
+});
+
+test('a newer settings update is never overwritten by the stale snapshot', async () => {
+  const host = scriptedHost(PREVIOUS);
+  host.patchBehavior = (_patch, call) => {
+    if (call === 1) {
+      host.state = structuredClone(NEWER);
+      return 'ignore';
+    }
+    return 'apply';
+  };
+  await assert.rejects(promoteGitHubAppBindingWithReadback({ ...PROMOTE, ...(host.makeDeps() as object) } as never), (error: unknown) => {
+    assert.ok(error instanceof GitHubAppSaveError);
+    assert.equal(error.code, 'unverified');
+    return true;
+  });
+  assert.deepEqual(host.log, ['patch1'], 'no restore write was made');
+  assert.deepEqual(host.state, NEWER, 'the newer update is untouched');
+});
+
+test('binding the candidate key never allows the secret-ref-stripping retry', async () => {
+  const seen: Array<{ patch: unknown; options: unknown }> = [];
+  await bindGitHubAppKeyCandidate({
+    companyId: 'company-1',
+    secretId: 'candidate-secret',
+    patch: async (patch, options) => {
+      seen.push({ patch, options });
+    }
+  });
+  assert.deepEqual(seen, [
+    {
+      patch: { githubAppPrivateKeyCandidateRefs: { 'company-1': { type: 'secret_ref', secretId: 'candidate-secret' } } },
+      options: { allowSecretRefStripFallback: false }
+    }
+  ]);
+});
+
+test('a write error followed by a readback that shows neither old nor new settings is unverified, not kept', async () => {
+  const host = scriptedHost(PREVIOUS);
+  host.patchBehavior = () => {
+    host.state = structuredClone(NEWER);
+    return 'throw';
+  };
+  await assert.rejects(promoteGitHubAppBindingWithReadback({ ...PROMOTE, ...(host.makeDeps() as object) } as never), (error: unknown) => {
+    assert.ok(error instanceof GitHubAppSaveError);
+    assert.equal(error.code, 'unverified');
+    assert.ok(!/unchanged|kept/.test(error.message));
+    return true;
+  });
 });

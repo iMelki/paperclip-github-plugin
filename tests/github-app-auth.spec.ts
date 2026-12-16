@@ -12,6 +12,8 @@ import {
   redactCredentials,
   scrubErrorCredentials,
   looksLikeRawPrivateKeyValue,
+  buildSafeGitHubApiError,
+  GitHubAppApiError,
   GitHubAppAuthError,
   GITHUB_APP_JWT_BACKDATE_SECONDS,
   GITHUB_APP_JWT_LIFETIME_SECONDS,
@@ -381,4 +383,46 @@ test('a raw PEM or multi-word value is not a secret ref', () => {
   assert.equal(looksLikeRawPrivateKeyValue('two words'), true);
   assert.equal(looksLikeRawPrivateKeyValue('11111111-2222-4333-8444-555555555555'), false);
   assert.equal(looksLikeRawPrivateKeyValue('app-key-secret'), false);
+});
+
+test('the safe API error is rebuilt from validated fields and carries no injected text', () => {
+  const bait = 'free text bait';
+  const upstream = Object.assign(new Error(`${bait} ${INSTALLATION_TOKEN} rate limit`), {
+    status: 403,
+    request: { headers: { authorization: `token ${INSTALLATION_TOKEN}` }, url: bait },
+    response: {
+      status: 403,
+      url: bait,
+      headers: {
+        'x-github-request-id': `${INSTALLATION_TOKEN}`,
+        'x-ratelimit-remaining': '0',
+        'x-ratelimit-reset': '1800000000',
+        'x-accepted-github-permissions': `issues=write; ${bait}`,
+        'x-custom-echo': bait
+      },
+      data: {
+        message: `${bait} rate limit`,
+        errors: [
+          { resource: bait, field: bait, code: bait, message: bait },
+          { resource: 'PullRequest', field: 'head', code: 'invalid', message: bait },
+          { resource: INSTALLATION_TOKEN, field: 'ghs_abcdefghijklmnopqrstuvwxyz0123', code: 'custom' }
+        ]
+      }
+    }
+  });
+  const safe = buildSafeGitHubApiError(upstream, { method: 'GET', path: `/repos/o/r/issues/${bait}` }, [INSTALLATION_TOKEN]);
+
+  assert.ok(safe instanceof GitHubAppApiError);
+  assert.notEqual(safe, upstream);
+  const rendered = JSON.stringify({ message: safe.message, stack: safe.stack, own: { ...safe } });
+  for (const text of [bait, INSTALLATION_TOKEN, 'ghs_abcdefghij', 'x-custom-echo']) {
+    assert.ok(!rendered.includes(text), `${text} must not survive`);
+  }
+  assert.equal(safe.status, 403);
+  assert.equal(safe.path, '[redacted-path]');
+  assert.equal(safe.requestId, undefined, 'a request id that is not a plain id is dropped');
+  assert.equal(safe.response.headers['x-ratelimit-remaining'], '0');
+  assert.equal(safe.response.headers['x-ratelimit-reset'], '1800000000');
+  assert.match(safe.message, /rate limit/, 'the rate-limit signal survives as a fixed phrase');
+  assert.deepEqual(safe.response.data.errors, [{ resource: 'PullRequest', field: 'head', code: 'invalid' }, { code: 'custom' }]);
 });
