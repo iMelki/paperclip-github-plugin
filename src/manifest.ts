@@ -94,6 +94,25 @@ export const manifest: PaperclipPluginManifestV1 = {
         description: 'Company id to Paperclip secret reference for the GitHub token.',
         additionalProperties: COMPANY_SECRET_REF_VALUE_SCHEMA
       },
+      githubAppBindings: {
+        type: 'object',
+        title: 'GitHub App Bindings',
+        description: 'Company id to the GitHub App id and installation id used to mint short-lived installation tokens.',
+        additionalProperties: {
+          type: 'object',
+          properties: {
+            appId: { type: 'integer' },
+            installationId: { type: 'integer' }
+          },
+          required: ['appId', 'installationId']
+        }
+      },
+      githubAppPrivateKeyRefs: {
+        type: 'object',
+        title: 'GitHub App Private Key Secrets',
+        description: 'Company id to Paperclip secret reference for the GitHub App private key (PEM).',
+        additionalProperties: COMPANY_SECRET_REF_VALUE_SCHEMA
+      },
       paperclipBoardApiTokenRefs: {
         type: 'object',
         title: 'Paperclip Board Token Secrets',

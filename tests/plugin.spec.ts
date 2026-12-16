@@ -1,4 +1,5 @@
 import { strict as assert } from 'node:assert';
+import { generateKeyPairSync } from 'node:crypto';
 import { chmod, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -1306,13 +1307,14 @@ async function createGitHubAgentToolHarness(options: {
   repositoryUrl?: string;
   includeMapping?: boolean;
   workspacePath?: string;
+  config?: Record<string, unknown>;
 } = {}) {
   const repositoryUrl = options.repositoryUrl ?? 'https://github.com/paperclipai/example-repo';
   const includeMapping = options.includeMapping ?? true;
   const workspacePath = options.workspacePath ?? '/tmp/paperclip-github-plugin-example-repo/.paperclip/worktrees/issue-worktree';
   const harness = createTestHarness({
     manifest,
-    config: testGitHubSecretRefConfig()
+    config: options.config ?? testGitHubSecretRefConfig()
   });
   harness.ctx.secrets.resolve = async () => TEST_GITHUB_TOKEN;
   const project = createProjectFixture({
@@ -2382,6 +2384,105 @@ test('create_pull_request applies labels, requests reviewers, and links the pull
     assert.deepEqual(details?.linkedPullRequests, [
       { number: 21, repositoryUrl: 'https://github.com/paperclipai/example-repo' }
     ]);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('create_pull_request publishes the branch and calls GitHub with a minted GitHub App installation token', async () => {
+  const { privateKey } = generateKeyPairSync('rsa', {
+    modulusLength: 2048,
+    privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+    publicKeyEncoding: { type: 'spki', format: 'pem' }
+  });
+  const installationToken = 'ghs_installation_token_for_publish';
+  const harness = await createGitHubAgentToolHarness({
+    config: {
+      githubTokenRefs: { 'company-1': { type: 'secret_ref', secretId: TEST_GITHUB_SECRET_ID } },
+      githubAppBindings: { 'company-1': { appId: 424242, installationId: 777 } },
+      githubAppPrivateKeyRefs: { 'company-1': { type: 'secret_ref', secretId: 'app-key-secret' } }
+    }
+  });
+  harness.ctx.secrets.resolve = async (ref) => {
+    const id = typeof ref === 'string' ? ref : (ref as { secretId?: string }).secretId;
+    return id === 'app-key-secret' ? privateKey : TEST_GITHUB_TOKEN;
+  };
+  const issue = await harness.ctx.issues.create({
+    companyId: 'company-1',
+    projectId: 'project-1',
+    title: 'Fix the importer',
+    description: 'Publish with an App token.',
+    status: 'in_progress',
+    assigneeAgentId: 'agent-1',
+    executionWorkspaceId: 'execution-workspace-1'
+  });
+  await harness.ctx.entities.upsert({
+    entityType: 'paperclip-github-plugin.issue-link',
+    scopeKind: 'issue',
+    scopeId: issue.id,
+    externalId: 'https://github.com/paperclipai/example-repo/issues/12',
+    data: {
+      companyId: 'company-1',
+      paperclipProjectId: 'project-1',
+      repositoryUrl: 'https://github.com/paperclipai/example-repo',
+      githubIssueId: 1200,
+      githubIssueNumber: 12,
+      githubIssueUrl: 'https://github.com/paperclipai/example-repo/issues/12',
+      creatorLogin: 'reporter',
+      githubIssueState: 'open',
+      commentsCount: 0,
+      linkedPullRequestNumbers: [],
+      labels: [],
+      syncedAt: '2026-09-16T00:00:00.000Z'
+    }
+  });
+  const originalFetch = globalThis.fetch;
+  const authorizations: Array<{ path: string; authorization: string | null }> = [];
+
+  globalThis.fetch = async (input, init) => {
+    const url = new URL(getRequestUrl(input));
+    authorizations.push({ path: url.pathname, authorization: getRequestHeader(input, init, 'authorization') });
+    if (url.pathname === '/app/installations/777/access_tokens') {
+      return jsonResponse({ token: installationToken, expires_at: new Date(Date.now() + 3_600_000).toISOString() }, 201);
+    }
+    if (url.pathname === '/repos/paperclipai/example-repo/pulls' && init?.method === 'POST') {
+      return jsonResponse({
+        number: 22,
+        title: 'Fix the importer',
+        body: 'Fixes #12',
+        html_url: 'https://github.com/paperclipai/example-repo/pull/22',
+        state: 'open',
+        draft: false,
+        head: { ref: 'feature/fix-importer', sha: TEST_HEAD_COMMIT_SHA },
+        base: { ref: 'main' }
+      }, 201);
+    }
+    throw new Error(`Unexpected GitHub request: ${url.toString()}`);
+  };
+
+  try {
+    const result = await harness.executeTool('create_pull_request', {
+      paperclipIssueId: issue.id,
+      head: 'feature/fix-importer',
+      headCommitSha: TEST_HEAD_COMMIT_SHA,
+      base: 'main',
+      title: 'Fix the importer',
+      body: 'Fixes #12'
+    }, {
+      agentId: 'agent-1',
+      runId: 'run-1',
+      companyId: 'company-1',
+      projectId: 'project-1'
+    });
+
+    assert.ok(!result.error, result.error);
+    assert.equal(publishedBranchRequests.length, 1);
+    assert.equal(publishedBranchRequests[0]?.githubToken, installationToken, 'the git publisher received the installation token');
+    const pullRequestCall = authorizations.find((entry) => entry.path === '/repos/paperclipai/example-repo/pulls');
+    assert.ok(pullRequestCall?.authorization?.includes(installationToken));
+    assert.ok(authorizations.every((entry) => !entry.authorization?.includes(TEST_GITHUB_TOKEN)));
+    assert.ok(!JSON.stringify(harness.logs).includes(installationToken));
+    assert.ok(!JSON.stringify(result).includes(installationToken));
   } finally {
     globalThis.fetch = originalFetch;
   }
@@ -6463,6 +6564,135 @@ test('patchPluginConfig does not relay legacy raw credentials when the host reje
     ]);
   } finally {
     globalThis.fetch = originalFetch;
+  }
+});
+
+test('patchPluginConfig keeps GitHub App secret refs and ids when patching an unrelated setting', async () => {
+  const uiModule = await importFreshUiModule() as { patchPluginConfig: (pluginId: string, companyId: string, patch: Record<string, unknown>) => Promise<void> };
+  const originalFetch = globalThis.fetch;
+  const postBodies: unknown[] = [];
+
+  globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+    const url = getRequestUrl(input);
+    const method = (init?.method ?? 'GET').toUpperCase();
+    if (url === '/api/plugins/plugin-1/config?companyId=company-1' && method === 'GET') {
+      return jsonResponse({
+        configJson: {
+          githubAppBindings: { 'company-1': { appId: 424242, installationId: 777 } },
+          githubAppPrivateKeyRefs: { 'company-1': { type: 'secret_ref', secretId: 'app-key-secret' } }
+        }
+      });
+    }
+    if (url === '/api/plugins/plugin-1/config' && method === 'POST') {
+      postBodies.push(getJsonRequestBody(init));
+      return jsonResponse({ ok: true });
+    }
+    throw new Error(`Unexpected fetch request: ${method} ${url}`);
+  };
+
+  try {
+    await uiModule.patchPluginConfig('plugin-1', 'company-1', { paperclipApiBaseUrl: 'http://localhost:3100' });
+    assert.deepEqual(postBodies, [
+      {
+        companyId: 'company-1',
+        configJson: {
+          githubAppBindings: { 'company-1': { appId: 424242, installationId: 777 } },
+          githubAppPrivateKeyRefs: { 'company-1': { type: 'secret_ref', secretId: 'app-key-secret' } },
+          paperclipApiBaseUrl: 'http://localhost:3100'
+        }
+      }
+    ]);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+function stubPluginConfigHost(configJson: unknown, refuseSecretRefsOnFirstWrite: boolean) {
+  const postBodies: Array<{ configJson: Record<string, unknown> }> = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+    const url = getRequestUrl(input);
+    const method = (init?.method ?? 'GET').toUpperCase();
+    if (url === '/api/plugins/plugin-1/config?companyId=company-1' && method === 'GET') {
+      return jsonResponse({ configJson });
+    }
+    if (url === '/api/plugins/plugin-1/config' && method === 'POST') {
+      postBodies.push(getJsonRequestBody(init) as { configJson: Record<string, unknown> });
+      if (refuseSecretRefsOnFirstWrite && postBodies.length === 1) {
+        return jsonResponse({ error: 'Plugin secret references are disabled until company-scoped plugin config lands' }, 422);
+      }
+      return jsonResponse({ ok: true });
+    }
+    throw new Error(`Unexpected fetch request: ${method} ${url}`);
+  };
+  return { postBodies, restore: () => { globalThis.fetch = originalFetch; } };
+}
+
+const APP_CONFIG_PATCH = {
+  githubAppBindings: { 'company-1': { appId: 424242, installationId: 777 } },
+  githubAppPrivateKeyRefs: { 'company-1': { type: 'secret_ref', secretId: 'app-key-secret' } }
+};
+
+test('GitHub App promotion never takes the secret-ref-stripping retry when the host refuses refs', async () => {
+  const uiModule = await importFreshUiModule() as { patchPluginConfig: (pluginId: string, companyId: string, patch: Record<string, unknown>, options?: Record<string, unknown>) => Promise<void> };
+  const host = stubPluginConfigHost({}, true);
+  try {
+    await assert.rejects(
+      uiModule.patchPluginConfig('plugin-1', 'company-1', APP_CONFIG_PATCH, { allowSecretRefStripFallback: false }),
+      /does not accept plugin secret references.*previous settings were kept/
+    );
+    assert.equal(host.postBodies.length, 1, 'no second, stripped write was attempted');
+  } finally {
+    host.restore();
+  }
+});
+
+test('the generic secret-ref retry never leaves GitHub App ids behind without their key ref', async () => {
+  const uiModule = await importFreshUiModule() as { patchPluginConfig: (pluginId: string, companyId: string, patch: Record<string, unknown>) => Promise<void> };
+  const host = stubPluginConfigHost({}, true);
+  try {
+    await uiModule.patchPluginConfig('plugin-1', 'company-1', { ...APP_CONFIG_PATCH, paperclipApiBaseUrl: 'http://localhost:3100' });
+    assert.equal(host.postBodies.length, 2);
+    const stripped = host.postBodies[1]?.configJson ?? {};
+    assert.equal('githubAppPrivateKeyRefs' in stripped, false);
+    assert.equal('githubAppBindings' in stripped, false, 'ids without a key ref would make every sync fail closed');
+  } finally {
+    host.restore();
+  }
+});
+
+test('a failed App candidate bind on a host that refuses secret refs leaves the existing token and board refs untouched', async () => {
+  const uiModule = await importFreshUiModule() as {
+    patchPluginConfig: (pluginId: string, companyId: string, patch: Record<string, unknown>, options?: Record<string, unknown>) => Promise<void>;
+  };
+  const githubAppModule = await import('../src/ui/github-app.ts');
+  const host = stubPluginConfigHost({
+    githubTokenRefs: { 'company-1': { type: 'secret_ref', secretId: 'working-token-secret' } },
+    paperclipBoardApiTokenRefs: { 'company-1': { type: 'secret_ref', secretId: 'working-board-secret' } }
+  }, true);
+  try {
+    await assert.rejects(
+      githubAppModule.bindGitHubAppKeyCandidate({
+        companyId: 'company-1',
+        secretId: 'candidate-secret',
+        patch: (patch, options) => uiModule.patchPluginConfig('plugin-1', 'company-1', patch, options)
+      }),
+      /does not accept plugin secret references/
+    );
+    assert.equal(host.postBodies.length, 1, 'no stripped second write that would drop the working refs');
+  } finally {
+    host.restore();
+  }
+});
+
+test('a misplaced raw private key field is not relayed back to the host', async () => {
+  const uiModule = await importFreshUiModule() as { patchPluginConfig: (pluginId: string, companyId: string, patch: Record<string, unknown>) => Promise<void> };
+  const host = stubPluginConfigHost({ githubAppPrivateKey: '-----BEGIN PRIVATE KEY-----', privateKey: 'raw', customFlag: true }, false);
+  try {
+    await uiModule.patchPluginConfig('plugin-1', 'company-1', { paperclipApiBaseUrl: 'http://localhost:3100' });
+    assert.deepEqual(host.postBodies[0]?.configJson, { customFlag: true, paperclipApiBaseUrl: 'http://localhost:3100' });
+  } finally {
+    host.restore();
   }
 });
 

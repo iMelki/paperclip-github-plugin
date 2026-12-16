@@ -105,6 +105,28 @@ test('publishes the exact local branch tip through a sanitized temporary git dir
   }
 });
 
+test('publishes with the x-access-token username so a GitHub App installation token works over HTTPS', async () => {
+  const calls: TestGitCall[] = [];
+  await publishLocalBranchForPullRequest({
+    workspacePath: '/srv/example',
+    repositoryUrl: 'https://github.com/paperclipai/example-repo',
+    branchName: 'feature/atomic-pr',
+    expectedCommitSha: COMMIT_SHA,
+    baseBranch: 'main',
+    githubToken: 'ghs_installation_token_value'
+  }, {
+    runGit: createSuccessfulRunner(calls)
+  });
+
+  const authenticatedCalls = calls.filter((call) => call.credential !== undefined);
+  assert.ok(authenticatedCalls.length >= 3);
+  for (const call of authenticatedCalls) {
+    assert.equal(call.credential, 'ghs_installation_token_value');
+    assert.match(call.env.GIT_CONFIG_VALUE_1 ?? '', /username=x-access-token/);
+    assert.doesNotMatch(call.env.GIT_CONFIG_VALUE_1 ?? '', /ghs_installation_token_value/);
+  }
+});
+
 test('rejects a requested commit that is not the exact local branch tip before authenticated git runs', async () => {
   const calls: TestGitCall[] = [];
   const runGit = createSuccessfulRunner(calls);

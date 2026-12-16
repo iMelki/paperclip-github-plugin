@@ -328,3 +328,84 @@ test('a toast raised after the page unmounted is dropped', async () => {
   liveToast({ title: 'company A finished after the switch', tone: 'success' });
   assert.equal(toastLog.length, 1, 'an unmounted page cannot toast');
 });
+
+function appInput(id: string): HTMLInputElement | HTMLTextAreaElement | null {
+  const node = dom.window.document.getElementById(id);
+  return node instanceof dom.window.HTMLInputElement || node instanceof dom.window.HTMLTextAreaElement ? node : null;
+}
+
+test('settings that report GitHub App auth show it as active after hydration', async () => {
+  readyCompanies.add('company-a');
+  settingsByCompany.set(
+    'company-a',
+    baseSettings('company-a', { githubTokenConfigured: true, githubAppConfigured: true, githubTokenLogin: 'example-app[bot]' })
+  );
+  const root = await mount();
+  await tick(root);
+
+  const text = dom.window.document.body.textContent ?? '';
+  assert.match(text, /GitHub App authentication \(active/);
+  assert.doesNotMatch(text, /GitHub App authentication \(optional\)/);
+  assertNoActions();
+  root.unmount();
+});
+
+test('typed GitHub App fields are cleared when the company changes', async () => {
+  readyCompanies.add('company-a');
+  settingsByCompany.set('company-a', baseSettings('company-a'));
+  const root = await mount();
+  await tick(root);
+
+  for (const [id, value] of [
+    ['github-app-id', '4242'],
+    ['github-app-installation-id', '777'],
+    ['github-app-private-key', '-----BEGIN PRIVATE KEY-----']
+  ] as const) {
+    const input = appInput(id);
+    assert.ok(input, `${id} is present`);
+    const proto = input instanceof dom.window.HTMLTextAreaElement ? dom.window.HTMLTextAreaElement.prototype : dom.window.HTMLInputElement.prototype;
+    const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+    await act(async () => {
+      setter?.call(input, value);
+      const propsKey = Object.keys(input).find((key) => key.startsWith('__reactProps'));
+      const props = propsKey ? (input as unknown as Record<string, { onChange?: (event: unknown) => void }>)[propsKey] : undefined;
+      props?.onChange?.({ currentTarget: input, target: input });
+    });
+    assert.equal(appInput(id)?.value, value);
+  }
+
+  host.companyId = 'company-b';
+  host.companyPrefix = 'cb';
+  await tick(root);
+
+  for (const id of ['github-app-id', 'github-app-installation-id', 'github-app-private-key']) {
+    assert.equal(appInput(id)?.value ?? '', '', `${id} was cleared`);
+  }
+  assert.equal(dom.window.document.body.textContent?.includes('BEGIN PRIVATE KEY'), false);
+  assertNoActions();
+  root.unmount();
+});
+
+test('typed GitHub App fields are cleared when settings sync from the host', async () => {
+  readyCompanies.add('company-a');
+  settingsByCompany.set('company-a', baseSettings('company-a'));
+  const root = await mount();
+  await tick(root);
+
+  const input = appInput('github-app-private-key');
+  assert.ok(input);
+  const setter = Object.getOwnPropertyDescriptor(dom.window.HTMLTextAreaElement.prototype, 'value')?.set;
+  await act(async () => {
+    setter?.call(input, '-----BEGIN PRIVATE KEY-----');
+    const propsKey = Object.keys(input).find((key) => key.startsWith('__reactProps'));
+    const props = propsKey ? (input as unknown as Record<string, { onChange?: (event: unknown) => void }>)[propsKey] : undefined;
+    props?.onChange?.({ currentTarget: input, target: input });
+  });
+  assert.equal(appInput('github-app-private-key')?.value, '-----BEGIN PRIVATE KEY-----');
+
+  settingsByCompany.set('company-a', baseSettings('company-a', { updatedAt: '2026-10-22T13:00:00.000Z' }));
+  await tick(root);
+
+  assert.equal(appInput('github-app-private-key')?.value ?? '', '', 'the pasted key does not survive a settings refresh');
+  root.unmount();
+});
