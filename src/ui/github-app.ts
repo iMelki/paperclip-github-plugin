@@ -42,7 +42,7 @@ export function toSafeGitHubAppValidationError(error: unknown): GitHubAppSaveErr
       code
     );
   }
-  return new GitHubAppSaveError(VALIDATION_ERROR_MESSAGES[code] ?? VALIDATION_ERROR_MESSAGES.unknown!, code);
+  return new GitHubAppSaveError((Object.hasOwn(VALIDATION_ERROR_MESSAGES, code) ? VALIDATION_ERROR_MESSAGES[code] : undefined) ?? VALIDATION_ERROR_MESSAGES.unknown!, code);
 }
 
 export interface GitHubAppFormInput {
@@ -170,11 +170,10 @@ const UNVERIFIED_MESSAGE =
  * Writes the App ids and key ref in one config write (no secret-ref-stripping fallback) and reads
  * the saved config back. Success needs the exact ids and key ref to read back.
  *
- * On any other outcome the function only claims what a readback proved: the previous settings are
- * "kept" or "rolled back" only when a readback shows the previous binding active; a restore is only
- * attempted when the current config is still what this write (or the previous config) produced, so a
- * newer update by someone else is never overwritten with a stale snapshot; everything else is
- * reported as unverified.
+ * It NEVER writes a restore: the host has no version-checked write, so a restore could overwrite a
+ * settings save that landed in between with this stale snapshot. On any failure it does one readback
+ * and reports exactly what that shows: `not_saved_verified` only when the previous binding is still
+ * active and the wanted one was not written, otherwise `unverified`.
  */
 export async function promoteGitHubAppBindingWithReadback(input: {
   companyId: string;
@@ -198,62 +197,24 @@ export async function promoteGitHubAppBindingWithReadback(input: {
   if (!previous) {
     throw new GitHubAppSaveError(UNVERIFIED_MESSAGE, 'unverified');
   }
-  const isWanted = (state: CompanyAppState) => sameBinding(state, wanted) && sameKeyRef(state, wanted);
-  const isPrevious = (state: CompanyAppState) => sameBinding(state, previous) && sameKeyRef(state, previous);
 
-  let writeFailed = false;
   try {
     await input.patch({
       githubAppBindings: { [companyId]: { appId: input.appId, installationId: input.installationId } },
       githubAppPrivateKeyRefs: { [companyId]: { type: 'secret_ref', secretId: input.secretId } }
     });
   } catch {
-    writeFailed = true;
+    // The readback below decides what can be claimed, even when the write reported an error.
   }
 
   const current = await read();
-  if (!current) {
-    throw new GitHubAppSaveError(UNVERIFIED_MESSAGE, 'unverified');
-  }
-  if (isWanted(current)) {
+  if (current && sameBinding(current, wanted) && sameKeyRef(current, wanted)) {
     return;
   }
-  if (writeFailed && isPrevious(current)) {
+  if (current && sameBinding(current, previous) && sameKeyRef(current, previous)) {
     throw new GitHubAppSaveError(
       'Paperclip could not save the GitHub App settings. A readback shows the previous settings are unchanged.',
       'not_saved_verified'
-    );
-  }
-
-  // Restore only when each field is still the previous value or the value this write set. Anything
-  // else was changed by someone else since: leave it alone.
-  const ours = (field: 'binding' | 'key') => {
-    const compare = field === 'binding' ? sameBinding : sameKeyRef;
-    return compare(current, previous) || compare(current, wanted);
-  };
-  if (!ours('binding') || !ours('key')) {
-    throw new GitHubAppSaveError(UNVERIFIED_MESSAGE, 'unverified');
-  }
-
-  try {
-    await input.patch({
-      githubAppBindings: {
-        [companyId]: previous.appId !== undefined && previous.installationId !== undefined
-          ? { appId: previous.appId, installationId: previous.installationId }
-          : null
-      },
-      githubAppPrivateKeyRefs: {
-        [companyId]: previous.secretId !== undefined ? { type: 'secret_ref', secretId: previous.secretId } : null
-      }
-    });
-  } catch {
-    // The readback below decides what can be claimed.
-  }
-  const restored = await read();
-  if (restored && isPrevious(restored)) {
-    throw new GitHubAppSaveError(
-      'Paperclip did not keep the GitHub App settings as saved. A readback shows the previous settings were restored.',
-      'rolled_back_verified'
     );
   }
   throw new GitHubAppSaveError(UNVERIFIED_MESSAGE, 'unverified');

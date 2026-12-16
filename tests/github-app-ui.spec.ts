@@ -10,7 +10,8 @@ import {
   GitHubAppSaveError,
   parseGitHubAppFormInput,
   promoteGitHubAppBindingWithReadback,
-  stageValidateAndPromoteGitHubAppBinding
+  stageValidateAndPromoteGitHubAppBinding,
+  toSafeGitHubAppValidationError
 } from '../src/ui/github-app.ts';
 import { mergePluginConfig, normalizePluginConfig } from '../src/ui/plugin-config.ts';
 
@@ -209,20 +210,19 @@ test('a host refusal keeps the previous working App config', async () => {
   assert.deepEqual(store.state, PREVIOUS);
 });
 
-test('a host that keeps the ids but drops the key ref is rolled back and never reported as saved', async () => {
+test('a host that keeps the ids but drops the key ref is reported unverified and no restore is written', async () => {
   const store = createConfigStore(PREVIOUS, 'drops-key-ref');
   await assert.rejects(
     promoteGitHubAppBindingWithReadback({ ...PROMOTE, readConfig: store.readConfig, patch: store.patch as never }),
-    /readback shows the previous settings were restored/
+    (error: unknown) => {
+      assert.ok(error instanceof GitHubAppSaveError);
+      assert.equal(error.code, 'unverified');
+      assert.ok(!/restored|rolled back|unchanged|kept/.test(error.message), error.message);
+      return true;
+    }
   );
-  assert.deepEqual(store.state, PREVIOUS, 'previous binding and key ref restored');
-
-  const first = createConfigStore({}, 'drops-key-ref');
-  await assert.rejects(
-    promoteGitHubAppBindingWithReadback({ ...PROMOTE, readConfig: first.readConfig, patch: first.patch as never }),
-    /readback shows the previous settings were restored/
-  );
-  assert.deepEqual(first.state.githubAppBindings, {}, 'a first-time setup leaves no half-saved ids behind');
+  assert.equal(store.patches.length, 1, 'exactly one write: no restore was attempted');
+  assert.equal(store.state.githubAppBindings?.['company-1']?.appId, 12, 'the partial state is left for the operator to see');
 });
 
 test('saving a token while the App is active keeps the bot identity', () => {
@@ -285,27 +285,13 @@ const NEWER: SavedConfig = {
   githubAppPrivateKeyRefs: { 'company-1': { type: 'secret_ref', secretId: 'newer-secret' } }
 };
 
-test('a failed restore is reported as unverified, never as rolled back', async () => {
-  const host = scriptedHost(PREVIOUS);
-  host.patchBehavior = (_patch, call) => (call === 1 ? 'apply-then-throw' : 'throw');
-  // Make the written state partial so a restore is attempted: previous binding kept, key ref replaced by ours.
-  const deps = host.makeDeps();
-  const originalPatch = deps.patch;
-  deps.patch = async (patch) => {
-    try { await originalPatch(patch); } catch (error) {
-      if (host.log.length === 1) {
-        host.state = { githubAppBindings: PREVIOUS.githubAppBindings, githubAppPrivateKeyRefs: { 'company-1': { type: 'secret_ref', secretId: PROMOTE.secretId } } };
-      }
-      throw error;
-    }
-  };
-  await assert.rejects(promoteGitHubAppBindingWithReadback({ ...PROMOTE, ...(deps as object) } as never), (error: unknown) => {
-    assert.ok(error instanceof GitHubAppSaveError);
-    assert.equal(error.code, 'unverified');
-    assert.ok(!/rolled back|restored|kept|unchanged/.test(error.message), error.message);
-    return true;
-  });
-  assert.deepEqual(host.log, ['patch1', 'patch2'], 'a restore was attempted and failed');
+test('a failed promote never issues a second write', async () => {
+  for (const behavior of ['throw', 'ignore', 'apply-then-throw'] as const) {
+    const host = scriptedHost(PREVIOUS);
+    host.patchBehavior = () => behavior;
+    await promoteGitHubAppBindingWithReadback({ ...PROMOTE, ...(host.makeDeps() as object) } as never).catch(() => undefined);
+    assert.deepEqual(host.log, ['patch1'], `${behavior}: only the one write was made`);
+  }
 });
 
 test('a write that errors but committed exactly what was wanted is confirmed by readback', async () => {
@@ -374,4 +360,12 @@ test('a write error followed by a readback that shows neither old nor new settin
     assert.ok(!/unchanged|kept/.test(error.message));
     return true;
   });
+});
+
+test('an unknown or inherited error code gets the safe fallback, not an object property', async () => {
+  for (const code of ['constructor', '__proto__', 'toString', 'hasOwnProperty']) {
+    const safe = toSafeGitHubAppValidationError(new Error(`github_app_error:${code}`));
+    assert.match(safe.message, /validation failed/, code);
+    assert.equal(typeof safe.message, 'string');
+  }
 });

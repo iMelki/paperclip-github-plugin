@@ -6696,18 +6696,6 @@ test('a misplaced raw private key field is not relayed back to the host', async 
   }
 });
 
-test('mergePluginConfig removes a company App binding when its patch entry is null', () => {
-  const merged = mergePluginConfig(
-    {
-      githubAppBindings: { 'company-1': { appId: 1, installationId: 2 }, 'company-2': { appId: 3, installationId: 4 } },
-      githubAppPrivateKeyRefs: { 'company-1': 'k1', 'company-2': 'k2' }
-    },
-    { githubAppBindings: { 'company-1': null }, githubAppPrivateKeyRefs: { 'company-1': null } }
-  );
-  assert.deepEqual(merged.githubAppBindings, { 'company-2': { appId: 3, installationId: 4 } });
-  assert.deepEqual(merged.githubAppPrivateKeyRefs, { 'company-2': { type: 'secret_ref', secretId: 'k2' } });
-});
-
 test('hasLegacyPluginSecretRefs only flags secret refs stored as bare secret-id strings', () => {
   assert.equal(hasLegacyPluginSecretRefs(undefined), false);
   assert.equal(hasLegacyPluginSecretRefs({}), false);

@@ -273,7 +273,7 @@ function readHeaders(raw: unknown, knownSecrets: readonly string[]): Record<stri
       : Object.entries(raw as Record<string, unknown>);
   for (const [name, value] of entries) {
     const key = name.toLowerCase();
-    const grammar = SAFE_HEADER_GRAMMAR[key];
+    const grammar = Object.hasOwn(SAFE_HEADER_GRAMMAR, key) ? SAFE_HEADER_GRAMMAR[key] : undefined;
     if (grammar && (typeof value === 'string' || typeof value === 'number')) {
       const text = String(value).trim();
       if (grammar.test(text) && !isCredentialLike(text, knownSecrets)) {

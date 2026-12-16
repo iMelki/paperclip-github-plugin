@@ -426,3 +426,20 @@ test('the safe API error is rebuilt from validated fields and carries no injecte
   assert.match(safe.message, /rate limit/, 'the rate-limit signal survives as a fixed phrase');
   assert.deepEqual(safe.response.data.errors, [{ resource: 'PullRequest', field: 'head', code: 'invalid' }, { code: 'custom' }]);
 });
+
+test('inherited object property names are not accepted as allow-listed headers', () => {
+  const headers = Object.assign(Object.create(null) as Record<string, string>, {
+    constructor: 'function Object() { [native code] }',
+    __proto__x: 'x',
+    toString: '1',
+    hasOwnProperty: '1',
+    'x-ratelimit-remaining': '0'
+  });
+  const safe = buildSafeGitHubApiError({ status: 403, response: { status: 403, headers } }, { method: 'GET', path: '/repos/o/r' });
+  assert.deepEqual(Object.keys(safe.response.headers), ['x-ratelimit-remaining']);
+  const plain = buildSafeGitHubApiError(
+    { status: 403, response: { status: 403, headers: JSON.parse('{"__proto__":"1","constructor":"1","x-ratelimit-reset":"5"}') } },
+    { method: 'GET', path: '/repos/o/r' }
+  );
+  assert.deepEqual(Object.keys(plain.response.headers), ['x-ratelimit-reset']);
+});
