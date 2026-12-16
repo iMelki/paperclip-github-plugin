@@ -26,6 +26,15 @@ import {
   resolveOrCreateCompanySecret as resolveOrCreateCompanySecretRequest,
   type CompanySecretSummary
 } from './host-secrets.ts';
+import {
+  bindGitHubAppKeyCandidate,
+  buildTokenSaveRegistration,
+  describeTokenSaved,
+  GitHubAppSaveError,
+  parseGitHubAppFormInput,
+  promoteGitHubAppBindingWithReadback,
+  stageValidateAndPromoteGitHubAppBinding
+} from './github-app.ts';
 import { resolveInstalledGitHubSyncPluginId, resolvePluginSettingsHref } from './plugin-installation.ts';
 import {
   hasLegacyPluginSecretRefs,
@@ -301,6 +310,7 @@ interface GitHubSyncSettings {
   paperclipApiBaseUrl?: string;
   paperclipApiBaseUrlConfigured?: boolean;
   githubTokenConfigured?: boolean;
+  githubAppConfigured?: boolean;
   githubTokenLogin?: string;
   githubTokenNeedsConfigSync?: boolean;
   githubTokenConfigSyncRef?: string;
@@ -5893,6 +5903,10 @@ async function readRawPluginConfig(pluginId: string, companyId: string): Promise
   return currentConfigResponse?.configJson;
 }
 
+export async function readSavedPluginConfig(pluginId: string, companyId: string): Promise<GitHubSyncPluginConfig> {
+  return normalizePluginConfig(await readRawPluginConfig(pluginId, companyId));
+}
+
 async function readPluginConfig(pluginId: string, companyId: string): Promise<GitHubSyncPluginConfig> {
   return normalizePluginConfig(await readRawPluginConfig(pluginId, companyId));
 }
@@ -6890,10 +6904,12 @@ function isPluginSecretReferencesDisabledError(error: unknown): boolean {
   return getActionErrorMessage(error, '').toLowerCase().includes('plugin secret references are disabled');
 }
 
-const PLUGIN_CONFIG_SECRET_KEY_PATTERN = /secret|token/iu;
+const PLUGIN_CONFIG_SECRET_KEY_PATTERN = /secret|token|privatekey/iu;
 const PLUGIN_CONFIG_SECRET_REF_KEYS = new Set([
   'githubTokenRefs',
   'githubTokenCandidateRefs',
+  'githubAppPrivateKeyRefs',
+  'githubAppPrivateKeyCandidateRefs',
   'paperclipBoardApiTokenRefs'
 ]);
 
@@ -6937,7 +6953,13 @@ function stripPluginSecretRefValue(value: unknown): unknown {
 }
 
 function stripPluginSecretRefConfig(config: GitHubSyncPluginConfig): GitHubSyncPluginConfig {
-  return stripPluginSecretRefValue(config) as GitHubSyncPluginConfig;
+  const stripped = stripPluginSecretRefValue(config) as GitHubSyncPluginConfig;
+  // The App binding is only meaningful together with its private key ref. Never leave the ids behind
+  // once the key ref is stripped: a half-saved binding would make every sync fail closed.
+  if (!stripped.githubAppPrivateKeyRefs) {
+    delete stripped.githubAppBindings;
+  }
+  return stripped;
 }
 
 function createCompanySecretCandidate(
@@ -7026,7 +7048,8 @@ async function writePluginConfig(pluginId: string, companyId: string, config: Gi
 export async function patchPluginConfig(
   pluginId: string,
   companyId: string,
-  patch: GitHubSyncPluginConfigPatch
+  patch: GitHubSyncPluginConfigPatch,
+  options: { allowSecretRefStripFallback?: boolean } = {}
 ): Promise<void> {
   if (!companyId) {
     throw new Error('Company context is required to save GitHub Sync plugin config.');
@@ -7051,6 +7074,12 @@ export async function patchPluginConfig(
   } catch (error) {
     if (!isPluginSecretReferencesDisabledError(error)) {
       throw error;
+    }
+
+    if (options.allowSecretRefStripFallback === false) {
+      // The caller cannot work without its secret refs (GitHub App promotion). Refuse instead of
+      // saving a config with the refs stripped; the previous config is left as it was.
+      throw new Error('This Paperclip host does not accept plugin secret references, so the GitHub App could not be saved. The previous settings were kept.');
     }
 
     // Pre-2026.831 hosts reject binding refs, and the bare secret-id strings they already store are
@@ -11368,6 +11397,7 @@ function GitHubSyncCompanySettingsPage(): React.JSX.Element {
   const saveRegistration = usePluginAction('settings.saveRegistration');
   const updateBoardAccess = usePluginAction('settings.updateBoardAccess');
   const validateToken = usePluginAction('settings.validateToken');
+  const validateGitHubApp = usePluginAction('settings.validateGitHubApp');
   const runSyncNow = usePluginAction('sync.runNow');
   const cancelSync = usePluginAction('sync.cancel');
   const [form, setForm] = useState<GitHubSyncSettings>(EMPTY_SETTINGS);
@@ -11384,6 +11414,10 @@ function GitHubSyncCompanySettingsPage(): React.JSX.Element {
   const [validatedLogin, setValidatedLogin] = useState<string | null>(null);
   const [boardAccessIdentity, setBoardAccessIdentity] = useState<string | null>(null);
   const [tokenDraft, setTokenDraft] = useState('');
+  const [appIdDraft, setAppIdDraft] = useState('');
+  const [installationIdDraft, setInstallationIdDraft] = useState('');
+  const [appPrivateKeyDraft, setAppPrivateKeyDraft] = useState('');
+  const [submittingApp, setSubmittingApp] = useState(false);
   const [showSavedTokenHint, setShowSavedTokenHint] = useState(false);
   const [showTokenEditor, setShowTokenEditor] = useState(false);
   const [exposeTokenAsHostSecret, setExposeTokenAsHostSecret] = useState(false);
@@ -11413,6 +11447,9 @@ function GitHubSyncCompanySettingsPage(): React.JSX.Element {
   // carry a ticked box (or a half-typed token) into the next company's save.
   useEffect(() => {
     setExposeTokenAsHostSecret(false);
+    setAppIdDraft('');
+    setInstallationIdDraft('');
+    setAppPrivateKeyDraft('');
   }, [hostContext.companyId]);
 
   useEffect(() => {
@@ -11437,6 +11474,7 @@ function GitHubSyncCompanySettingsPage(): React.JSX.Element {
       availableAssignees: settings.data.availableAssignees ?? [],
       paperclipApiBaseUrl: settings.data.paperclipApiBaseUrl,
       githubTokenConfigured: settings.data.githubTokenConfigured,
+      githubAppConfigured: settings.data.githubAppConfigured,
       paperclipBoardAccessConfigured: settings.data.paperclipBoardAccessConfigured,
       totalSyncedIssuesCount: settings.data.totalSyncedIssuesCount,
       updatedAt: settings.data.updatedAt
@@ -11449,6 +11487,9 @@ function GitHubSyncCompanySettingsPage(): React.JSX.Element {
     );
     setIgnoredAuthorsDraft(normalizeAdvancedSettings(settings.data.advancedSettings).ignoredIssueAuthorUsernames.join(', '));
     setTokenDraft('');
+    setAppIdDraft('');
+    setInstallationIdDraft('');
+    setAppPrivateKeyDraft('');
     setValidatedLogin(tokenUiState.validatedLogin);
     setBoardAccessIdentity(settings.data.paperclipBoardAccessConfigured ? savedBoardAccessIdentity : null);
     setShowSavedTokenHint(tokenUiState.showSavedTokenHint);
@@ -12201,6 +12242,7 @@ function GitHubSyncCompanySettingsPage(): React.JSX.Element {
       if (!trimmedToken) {
         throw new Error('Enter a GitHub token.');
       }
+      const appAuthActive = Boolean(form.githubAppConfigured);
 
       const { validation } = await stageValidateAndPromoteGitHubTokenCandidate({
         companyId,
@@ -12220,13 +12262,14 @@ function GitHubSyncCompanySettingsPage(): React.JSX.Element {
               [companyId]: candidate.id
             }
           });
-          await saveRegistration({
-            companyId,
-            githubTokenRefs: {
-              [companyId]: candidate.id
-            },
-            githubTokenLogin: candidateValidation.login
-          });
+          await saveRegistration(
+            buildTokenSaveRegistration({
+              companyId,
+              secretId: candidate.id,
+              login: candidateValidation.login,
+              appAuthActive
+            })
+          );
         }
       });
 
@@ -12251,14 +12294,12 @@ function GitHubSyncCompanySettingsPage(): React.JSX.Element {
       setShowSavedTokenHint(true);
       setShowTokenEditor(false);
       setTokenStatusOverride('valid');
-      setValidatedLogin(validation.login);
+      if (!appAuthActive) {
+        setValidatedLogin(validation.login);
+      }
       setTokenDraft('');
       setExposeTokenAsHostSecret(false);
-      toast({
-        title: `Authenticated as ${validation.login}`,
-        body: 'Token saved.',
-        tone: 'success'
-      });
+      toast(describeTokenSaved({ login: validation.login, appAuthActive }));
       if (hostSecretExposed) {
         toast({
           title: `Paperclip secret ${HOST_GITHUB_TOKEN_SECRET_NAME} updated`,
@@ -12295,6 +12336,84 @@ function GitHubSyncCompanySettingsPage(): React.JSX.Element {
       });
     } finally {
       setSubmittingToken(false);
+    }
+  }
+
+  async function handleSaveGitHubApp(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setSubmittingApp(true);
+
+    try {
+      const companyId = hostContext.companyId;
+      if (!companyId) {
+        throw new GitHubAppSaveError('Company context is required to save the GitHub App.');
+      }
+
+      const pluginId = await resolveCurrentPluginId(pluginIdFromLocation);
+      if (!pluginId) {
+        throw new GitHubAppSaveError('Plugin id is required to save the GitHub App.');
+      }
+
+      const parsed = parseGitHubAppFormInput({
+        appId: appIdDraft,
+        installationId: installationIdDraft,
+        privateKey: appPrivateKeyDraft
+      });
+
+      const { validation } = await stageValidateAndPromoteGitHubAppBinding({
+        companyId,
+        form: parsed,
+        createCandidateSecret: createCompanySecretCandidate,
+        bindCandidate: (candidate) =>
+          bindGitHubAppKeyCandidate({
+            companyId,
+            secretId: candidate.id,
+            patch: (patch, options) => patchPluginConfig(pluginId, companyId, patch, options)
+          }),
+        validateCandidate: (candidate) => validateGitHubApp(candidate) as Promise<{ login: string }>,
+        promoteCandidate: async (candidate, candidateValidation) => {
+          await promoteGitHubAppBindingWithReadback({
+            companyId,
+            appId: parsed.appId,
+            installationId: parsed.installationId,
+            secretId: candidate.id,
+            readConfig: () => readSavedPluginConfig(pluginId, companyId),
+            patch: (patch) => patchPluginConfig(pluginId, companyId, patch, { allowSecretRefStripFallback: false })
+          });
+          await saveRegistration({
+            companyId,
+            githubTokenLogin: candidateValidation.login
+          });
+        }
+      });
+
+      setForm((current) => ({ ...current, githubTokenConfigured: true, githubAppConfigured: true }));
+      setShowSavedTokenHint(true);
+      setTokenStatusOverride('valid');
+      setValidatedLogin(validation.login);
+      setAppIdDraft('');
+      setInstallationIdDraft('');
+      setAppPrivateKeyDraft('');
+      toast({
+        title: `Authenticated as ${validation.login}`,
+        body: 'GitHub App saved. Sync now uses short-lived installation tokens.',
+        tone: 'success'
+      });
+      notifyGitHubSyncSettingsChanged();
+
+      try {
+        await settings.refresh();
+      } catch {
+        return;
+      }
+    } catch (error) {
+      toast({
+        title: 'GitHub App could not be saved',
+        body: error instanceof GitHubAppSaveError ? error.message : 'Paperclip could not save and validate the GitHub App.',
+        tone: 'error'
+      });
+    } finally {
+      setSubmittingApp(false);
     }
   }
 
@@ -12756,6 +12875,75 @@ function GitHubSyncCompanySettingsPage(): React.JSX.Element {
                 </button>
               </div>
             )}
+
+            {hasCompanyContext ? (
+              <details className="ghsync__stack">
+                <summary>
+                  {form.githubAppConfigured
+                    ? 'GitHub App authentication (active: the App takes precedence over the token)'
+                    : 'GitHub App authentication (optional)'}
+                </summary>
+                <form className="ghsync__stack" onSubmit={handleSaveGitHubApp}>
+                  <div className="ghsync__field">
+                    <label htmlFor="github-app-id">App id</label>
+                    <input
+                      id="github-app-id"
+                      className="ghsync__input"
+                      type="text"
+                      inputMode="numeric"
+                      value={appIdDraft}
+                      disabled={settingsMutationsLocked}
+                      onChange={(event) => setAppIdDraft(event.currentTarget.value)}
+                      autoComplete="off"
+                    />
+                  </div>
+                  <div className="ghsync__field">
+                    <label htmlFor="github-app-installation-id">Installation id</label>
+                    <input
+                      id="github-app-installation-id"
+                      className="ghsync__input"
+                      type="text"
+                      inputMode="numeric"
+                      value={installationIdDraft}
+                      disabled={settingsMutationsLocked}
+                      onChange={(event) => setInstallationIdDraft(event.currentTarget.value)}
+                      autoComplete="off"
+                    />
+                  </div>
+                  <div className="ghsync__field">
+                    <label htmlFor="github-app-private-key">Private key (PEM)</label>
+                    <textarea
+                      id="github-app-private-key"
+                      className="ghsync__input"
+                      rows={4}
+                      value={appPrivateKeyDraft}
+                      disabled={settingsMutationsLocked}
+                      onChange={(event) => setAppPrivateKeyDraft(event.currentTarget.value)}
+                      placeholder="-----BEGIN RSA PRIVATE KEY-----"
+                      autoComplete="off"
+                      spellCheck={false}
+                    />
+                  </div>
+                  <div className="ghsync__actions">
+                    <div className="ghsync__button-row">
+                      <button
+                        type="submit"
+                        className={getPluginActionClassName({ variant: 'primary' })}
+                        disabled={
+                          settingsMutationsLocked
+                          || submittingApp
+                          || !appIdDraft.trim()
+                          || !installationIdDraft.trim()
+                          || !appPrivateKeyDraft.trim()
+                        }
+                      >
+                        <LoadingButtonContent busy={submittingApp} label="Save GitHub App" busyLabel="Saving…" />
+                      </button>
+                    </div>
+                  </div>
+                </form>
+              </details>
+            ) : null}
 
             {tokenPermissionWarningVisible ? (
               <div className="ghsync__permission-audit ghsync__permission-audit--warning">

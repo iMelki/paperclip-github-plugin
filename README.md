@@ -257,6 +257,28 @@ The host matches the name **exactly**, so the plugin looks for a secret named `G
 
 Leave it unchecked if you want the GitHub credential scoped to the plugin worker only. A secret named `GITHUB_TOKEN` is readable by any host feature and by agent-facing secret surfaces that resolve company secrets by name, which is a wider blast radius than a plugin secret reference bound to GitHub Sync. If you prefer separate credentials, create a `GITHUB_TOKEN` company secret manually with a narrower token instead of ticking the box.
 
+### GitHub App authentication
+
+Instead of a long-lived personal access token, a company can bind a GitHub App. The worker signs a short-lived JWT with the App's private key, exchanges it for an installation token and uses that token everywhere it would use the saved token: the Octokit clients, the git HTTPS branch publisher (username `x-access-token`) and the permission audit. Nothing needs to be renewed by hand.
+
+**Set up.** Create a GitHub App and install it on the repositories you sync. Grant the App only the permissions the sync needs (typically Metadata read, Issues write, Pull requests write, Contents write for branch publishing, and read access to Checks, Commit statuses and Actions). Then open **GitHub access** in GitHub Sync settings, expand **GitHub App authentication**, and enter the App id, the installation id and the private key (PEM). The key is saved as a company secret the same way the token is, bound into plugin config, validated through the worker (JWT, installation token, App identity) and only then promoted, so a bad key never replaces a working setup.
+
+**Plugin config.** Per company, `githubAppBindings.<company id>` holds `{ "appId": <number>, "installationId": <number> }` and `githubAppPrivateKeyRefs.<company id>` holds the private key as a `{ "type": "secret_ref", "secretId": "<uuid>" }` binding.
+
+**Behavior.**
+
+- When an App binding is present it takes precedence over the saved token for that company. Remove both App config keys to go back to the saved token; nothing else changes.
+- Installation tokens are cached per company in worker memory and refreshed 5 minutes before `expires_at`. They are never written to plugin state, entities or logs.
+- It fails closed. If the key cannot be resolved, signing fails or GitHub refuses to mint a token, no GitHub call is made and the run reports a fixed, non-secret error. A half-saved binding (ids without a key, or a key without ids) also fails closed instead of silently using the saved token.
+- An installation token cannot call `GET /user`. Settings show the App's bot identity (`<app-slug>[bot]`, read from `GET /app`) in place of the token owner.
+- `assign_to_current_user` refuses while App authentication is active, because an App is a bot and has no current user to assign. Use `update_issue` to assign a named user.
+- Pull requests and comments created through the plugin are authored by the App bot, not by a person.
+- A run with no company scope is refused while any App config exists (the error says to run it from a company), and it never falls back to a saved token. Company-scoped runs, including the scheduled per-company sync, are unaffected.
+- A present but invalid App configuration (for example installation id `0`, an empty key ref, a pasted PEM instead of a secret id, a corrupted non-object App map, or a stored `null` entry) is refused instead of silently using the saved token.
+- The private key secret is resolved through the host on every credential request and installation tokens are cached per key revision, so removing or rotating the secret takes effect at once. Config changes clear the cache.
+- For App-authenticated requests the worker logs structured diagnostics only (method, path, status, request id) and rebuilds upstream API errors from validated fields only (status, method, path, request id and a few fixed phrases), so upstream text never reaches logs, state or callers.
+- Saving a token while the App is active keeps the App bot as the displayed identity; the token is only a fallback if the App binding is removed.
+
 ### Worker-facing Paperclip API URL
 
 GitHub Sync uses direct worker-side Paperclip REST calls for host paths that are not fully covered by the plugin SDK, such as label reconciliation and some issue repair paths. By default, manual setup and sync actions use the current browser origin. If that origin is not reachable from the plugin worker, set **Worker Paperclip API URL** in GitHub Sync settings; the value is saved internally as plugin config `paperclipApiBaseUrl`.

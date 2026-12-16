@@ -14,13 +14,23 @@ export type PluginConfigSecretRefInput = string | PluginSecretRefBinding;
 export type PluginConfigBoardTokenRefs = Record<string, PluginSecretRefBinding>;
 export type PluginConfigGitHubTokenRefs = Record<string, PluginSecretRefBinding>;
 
+export interface PluginConfigGitHubAppBinding {
+  appId: number;
+  installationId: number;
+}
+export type PluginConfigGitHubAppBindings = Record<string, PluginConfigGitHubAppBinding>;
+
 export interface GitHubSyncPluginConfig extends Record<string, unknown> {
+  githubAppBindings?: PluginConfigGitHubAppBindings;
+  githubAppPrivateKeyRefs?: PluginConfigGitHubTokenRefs;
   githubTokenRefs?: PluginConfigGitHubTokenRefs;
   paperclipBoardApiTokenRefs?: PluginConfigBoardTokenRefs;
   paperclipApiBaseUrl?: string;
 }
 
 export interface GitHubSyncPluginConfigPatch extends Record<string, unknown> {
+  githubAppBindings?: PluginConfigGitHubAppBindings;
+  githubAppPrivateKeyRefs?: Record<string, PluginConfigSecretRefInput>;
   githubTokenRefs?: Record<string, PluginConfigSecretRefInput>;
   paperclipBoardApiTokenRefs?: Record<string, PluginConfigSecretRefInput>;
   paperclipApiBaseUrl?: string;
@@ -105,7 +115,7 @@ export function hasLegacyPluginSecretRefs(value: unknown): boolean {
     return false;
   }
 
-  return [value.githubTokenRefs, value.paperclipBoardApiTokenRefs].some((refs) =>
+  return [value.githubTokenRefs, value.githubAppPrivateKeyRefs, value.paperclipBoardApiTokenRefs].some((refs) =>
     isPlainRecord(refs)
     && Object.values(refs).some((secretRef) => !isPluginSecretRefBinding(secretRef) && Boolean(normalizeOptionalString(secretRef)))
   );
@@ -119,15 +129,52 @@ export function normalizePluginConfigGitHubTokenRefs(value: unknown): PluginConf
   return normalizeCompanySecretRefMap(value);
 }
 
+export function normalizePluginConfigGitHubAppBindings(value: unknown): PluginConfigGitHubAppBindings | undefined {
+  if (!isPlainRecord(value)) {
+    return undefined;
+  }
+
+  const toId = (candidate: unknown): number | undefined => {
+    const parsed = typeof candidate === 'string' && /^\d+$/u.test(candidate.trim()) ? Number(candidate.trim()) : candidate;
+    return typeof parsed === 'number' && Number.isSafeInteger(parsed) && parsed > 0 ? parsed : undefined;
+  };
+  const entries = Object.entries(value)
+    .map(([companyId, binding]) => {
+      const normalizedCompanyId = normalizeOptionalString(companyId);
+      const appId = isPlainRecord(binding) ? toId(binding.appId) : undefined;
+      const installationId = isPlainRecord(binding) ? toId(binding.installationId) : undefined;
+      return normalizedCompanyId && appId && installationId
+        ? [normalizedCompanyId, { appId, installationId }] as const
+        : null;
+    })
+    .filter((entry): entry is readonly [string, PluginConfigGitHubAppBinding] => Boolean(entry));
+
+  return entries.length > 0 ? Object.fromEntries(entries) : undefined;
+}
+
 export function normalizePluginConfig(value: unknown): GitHubSyncPluginConfig {
   if (!isPlainRecord(value)) {
     return {};
   }
 
   const record = { ...value };
+  const githubAppBindings = normalizePluginConfigGitHubAppBindings(record.githubAppBindings);
+  const githubAppPrivateKeyRefs = normalizeCompanySecretRefMap(record.githubAppPrivateKeyRefs);
   const githubTokenRefs = normalizePluginConfigGitHubTokenRefs(record.githubTokenRefs);
   const paperclipBoardApiTokenRefs = normalizePluginConfigBoardTokenRefs(record.paperclipBoardApiTokenRefs);
   const paperclipApiBaseUrl = normalizePaperclipApiBaseUrl(record.paperclipApiBaseUrl);
+
+  if (githubAppBindings) {
+    record.githubAppBindings = githubAppBindings;
+  } else {
+    delete record.githubAppBindings;
+  }
+
+  if (githubAppPrivateKeyRefs) {
+    record.githubAppPrivateKeyRefs = githubAppPrivateKeyRefs;
+  } else {
+    delete record.githubAppPrivateKeyRefs;
+  }
 
   if (githubTokenRefs) {
     record.githubTokenRefs = githubTokenRefs;
@@ -161,6 +208,10 @@ export function mergePluginConfig(
   const current = normalizePluginConfig(currentValue);
   const currentGitHubTokenRefs = normalizePluginConfigGitHubTokenRefs(current.githubTokenRefs);
   const patchGitHubTokenRefs = normalizePluginConfigGitHubTokenRefs(patch.githubTokenRefs);
+  const currentAppBindings = normalizePluginConfigGitHubAppBindings(current.githubAppBindings);
+  const patchAppBindings = normalizePluginConfigGitHubAppBindings(patch.githubAppBindings);
+  const currentAppKeyRefs = normalizeCompanySecretRefMap(current.githubAppPrivateKeyRefs);
+  const patchAppKeyRefs = normalizeCompanySecretRefMap(patch.githubAppPrivateKeyRefs);
   const currentBoardTokenRefs = normalizePluginConfigBoardTokenRefs(current.paperclipBoardApiTokenRefs);
   const patchBoardTokenRefs = normalizePluginConfigBoardTokenRefs(patch.paperclipBoardApiTokenRefs);
   const next = normalizePluginConfig({
@@ -181,6 +232,28 @@ export function mergePluginConfig(
     }
   } else if (currentGitHubTokenRefs) {
     next.githubTokenRefs = currentGitHubTokenRefs;
+  }
+
+  if ('githubAppBindings' in patch) {
+    const merged = { ...(currentAppBindings ?? {}), ...(patchAppBindings ?? {}) };
+    if (Object.keys(merged).length > 0) {
+      next.githubAppBindings = merged;
+    } else {
+      delete next.githubAppBindings;
+    }
+  } else if (currentAppBindings) {
+    next.githubAppBindings = currentAppBindings;
+  }
+
+  if ('githubAppPrivateKeyRefs' in patch) {
+    const merged = { ...(currentAppKeyRefs ?? {}), ...(patchAppKeyRefs ?? {}) };
+    if (Object.keys(merged).length > 0) {
+      next.githubAppPrivateKeyRefs = merged;
+    } else {
+      delete next.githubAppPrivateKeyRefs;
+    }
+  } else if (currentAppKeyRefs) {
+    next.githubAppPrivateKeyRefs = currentAppKeyRefs;
   }
 
   if ('paperclipBoardApiTokenRefs' in patch) {
